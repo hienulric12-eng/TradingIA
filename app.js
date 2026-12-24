@@ -1,0 +1,352 @@
+'use strict';
+const E = Engine, $ = s => document.querySelector(s);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const store = { get(k, d) { try { const v = localStorage.getItem('tia.' + k); return v ? JSON.parse(v) : d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('tia.' + k, JSON.stringify(v)); return true; } catch { toast('Stockage plein : exportez une sauvegarde.'); return false; } } };
+
+const SYMS = { frxXAUUSD: 'XAUUSD', frxEURUSD: 'EURUSD', frxGBPUSD: 'GBPUSD', frxUSDJPY: 'USDJPY', frxGBPJPY: 'GBPJPY', frxAUDUSD: 'AUDUSD', OTC_DJI: 'US30', OTC_NDX: 'NAS100', OTC_SPC: 'SPX500', cryBTCUSD: 'BTCUSD' };
+const TFS = { M1: 60, M5: 300, M15: 900, M30: 1800, H1: 3600, H4: 14400, D1: 86400, W1: 604800 };
+const HIGHER = { M1: 'M15', M5: 'H1', M15: 'H1', M30: 'H4', H1: 'H4', H4: 'D1', D1: 'W1' };
+const WEIGHT = { W1: 2, D1: 3, H4: 3, H1: 2, M30: 1, M15: 1, M5: .5, M1: .25 };
+const S = Object.assign({ symbol: 'frxXAUUSD', tf: 'M15', strat: 'repli', balance: 10, riskPct: 2, dailyPct: 6, maxTrades: 2, leverage: 500, watch: Object.keys(SYMS), spread: {}, contract: {}, minLot: {}, newsAt: '', rr: 2 }, store.get('settings', {}));
+const save = () => store.set('settings', S);
+const contractOf = s => S.contract[s] ?? (s === 'frxXAUUSD' ? 100 : s.startsWith('frx') ? 100000 : 1);
+const minLotOf = s => S.minLot[s] ?? 0.01;
+const spreadOf = s => S.spread[s] ?? (s === 'frxXAUUSD' ? 0.3 : s.endsWith('JPY') ? 0.02 : s.startsWith('frx') ? 0.00015 : s === 'cryBTCUSD' ? 30 : 3);
+const name = s => SYMS[s] || (catalog.find(c => c.s === s) || {}).n || s;
+
+let raw = {}, ana = {}, price = null, liveSpread = null, lastTick = 0, pip = 2, catalog = [], usdjpy = null, view = 'home', loading = false, gen = 0, lastError = '', bt = null;
+const fmt = (v, d = pip) => v === null || v === undefined || !isFinite(v) ? '—' : v.toFixed(d);
+const money = v => v === null || !isFinite(v) ? '—' : v.toFixed(2) + ' $';
+const when = t => new Date(t * 1000).toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+const cls = d => d > 0 ? 'up' : d < 0 ? 'dn' : 'mu';
+const now = () => Math.floor(Date.now() / 1000);
+
+/* ---------- Connexion Deriv (flux public, sans clé) ---------- */
+const URL_WS = 'wss://api.derivws.com/trading/v1/options/ws/public';
+let ws, reqId = 0, retry = 1000; const waiting = new Map();
+function connect() {
+  setStatus('Connexion…');
+  ws = new WebSocket(URL_WS);
+  ws.onopen = async () => { retry = 1000; lastError = ''; try { const r = await call({ active_symbols: 'brief' }); catalog = (r.active_symbols || []).map(a => ({ s: a.underlying_symbol || a.symbol, n: a.underlying_symbol_name || a.display_name, m: a.market })).filter(a => a.m !== 'synthetic_index'); } catch {} fillSelects(); loadSymbol(); };
+  ws.onmessage = ev => { let m; try { m = JSON.parse(ev.data); } catch { return; }
+    const w = waiting.get(m.req_id); if (w) { waiting.delete(m.req_id); clearTimeout(w.to); m.error ? w.no(new Error(m.error.message)) : w.ok(m); }
+    if (m.msg_type === 'tick' && m.tick && m.tick.symbol === S.symbol) onTick(m.tick); };
+  ws.onclose = () => { waiting.forEach(w => w.no(new Error('Connexion coupée'))); waiting.clear(); lastError = 'Connexion perdue, nouvelle tentative…'; setStatus(); setTimeout(connect, retry); retry = Math.min(retry * 2, 30000); };
+}
+function call(msg) { return new Promise((ok, no) => { if (!ws || ws.readyState !== 1) return no(new Error('Hors connexion')); const id = ++reqId;
+  waiting.set(id, { ok, no, to: setTimeout(() => { waiting.delete(id); no(new Error('Pas de réponse du serveur')); }, 15000) }); ws.send(JSON.stringify({ ...msg, req_id: id })); }); }
+async function candles(sym, sec, count = 1000, end = 'latest') {
+  const r = await call({ ticks_history: sym, style: 'candles', granularity: sec, count, end: String(end), adjust_start_time: 1 });
+  if (r.pip_size !== undefined && sym === S.symbol) pip = r.pip_size;
+  return (r.candles || []).map(c => ({ t: +c.epoch, o: +c.open, h: +c.high, l: +c.low, c: +c.close }));
+}
+async function loadSymbol() {
+  const my = ++gen, sym = S.symbol; loading = true; raw = {}; ana = {}; price = null; liveSpread = null; bt = null; lastTick = 0; setStatus('Chargement…'); render();
+  try {
+    await call({ forget_all: 'ticks' }).catch(() => {});
+    for (const [tf, sec] of Object.entries(TFS)) {
+      try { let d = tf === 'W1' ? E.aggregateWeek(await candles(sym, 86400, 3000)) : await candles(sym, sec, tf === S.tf ? 5000 : 1000);
+        if (my !== gen) return; raw[tf] = d; } catch (e) { if (my !== gen) return; lastError = tf + ' : ' + e.message; }
+    }
+    const last = raw.M1 && raw.M1[raw.M1.length - 1]; if (last) { price = last.c; lastTick = last.t; }
+    if (sym.endsWith('JPY')) { const u = await candles('frxUSDJPY', 60, 1); usdjpy = u.length ? u[0].c : null; }
+    analyse();
+    const r = await call({ ticks: sym, subscribe: 1 }).catch(e => { lastError = e.message; }); if (r && r.tick) onTick(r.tick);
+  } catch (e) { lastError = e.message; }
+  if (my === gen) { loading = false; setStatus(); render(); }
+}
+function onTick(t) {
+  price = +t.quote; lastTick = +t.epoch; liveSpread = t.ask && t.bid ? t.ask - t.bid : null;
+  let closed = false;
+  for (const [tf, sec] of Object.entries(TFS)) { const d = raw[tf]; if (!d || !d.length || tf === 'W1') continue; const l = d[d.length - 1], b = lastTick - lastTick % sec;
+    if (b > l.t) { d.push({ t: b, o: price, h: price, l: price, c: price }); closed = true; } else if (b === l.t) { l.h = Math.max(l.h, price); l.l = Math.min(l.l, price); l.c = price; } }
+  if (closed && !loading) { analyse(); if (view !== 'risk' && view !== 'journal' && view !== 'settings') render(); }
+  setStatus(); watchPrice(); if (view === 'chart') draw();
+}
+const closedOf = tf => { const d = raw[tf] || [], sec = TFS[tf]; return d.filter(k => k.t + sec <= (lastTick || now())); };
+function analyse() { ana = {}; for (const tf in TFS) { const d = closedOf(tf); if (d.length > 30) { const x = E.prepare(d); ana[tf] = { x, trend: E.trend(x) }; } } updateSignals(); }
+
+function setStatus(txt) {
+  const age = lastTick ? now() - lastTick : null;
+  $('#price').textContent = fmt(price);
+  $('#status').textContent = txt || lastError || (age === null ? 'Aucune donnée' : age > 90 ? '⚠ Dernier prix : ' + when(lastTick) + ' (marché fermé ou flux arrêté)' : 'Temps réel Deriv · ' + new Date(lastTick * 1000).toLocaleTimeString('fr-FR'));
+}
+
+/* ---------- Signaux ---------- */
+function current() {
+  const h = HIGHER[S.tf]; if (!ana[S.tf] || !h || !ana[h]) return { status: 'none', reason: 'Données en cours de chargement ou insuffisantes.' };
+  const x = ana[S.tf].x, g = E.evaluate(x, x.d.length - 1, { x: ana[h].x, sec: TFS[h] }, TFS[S.tf], S.strat);
+  if (g.status === 'none') return g;
+  const block = blocker(g); return block ? { status: 'none', reason: block, hidden: g } : g;
+}
+function blocker(g) {
+  if (now() - lastTick > 300) return 'Données non actualisées (marché fermé ou connexion coupée) : aucun signal.';
+  if (S.newsAt && Math.abs(new Date(S.newsAt) - Date.now()) < 30 * 60000) return 'Annonce économique importante à moins de 30 minutes : rester dehors.';
+  if ((liveSpread ?? spreadOf(S.symbol)) > 0.2 * g.risk) return 'Spread trop élevé par rapport au stop.';
+  if ((price - g.sl) * g.dir <= 0) return 'Scénario invalidé : le prix a déjà atteint le stop.';
+  if ((price - g.tp1) * g.dir >= 0) return 'Entrée trop tardive : le premier objectif est déjà touché.';
+  const d = day(); if (d.pnl <= -S.balance * S.dailyPct / 100) return 'Limite de perte du jour atteinte : arrêter pour aujourd’hui.';
+  if (d.count >= S.maxTrades) return 'Nombre maximal de trades du jour atteint.';
+  return null;
+}
+function day() { const k = new Date().toDateString(), j = store.get('journal', []).filter(t => new Date(t.date).toDateString() === k); return { count: j.length, pnl: j.reduce((s, t) => s + (+t.pnl || 0), 0) }; }
+function updateSignals() {
+  const list = store.get('signals', []), x = ana[S.tf] && ana[S.tf].x; if (!x) return;
+  for (const s of list) {
+    if (s.sym !== S.symbol || s.done) continue; const d = closedOf(s.tf), after = d.filter(k => k.t > s.t);
+    let filled = s.status === 'Confirmé' || /TP/.test(s.status);
+    for (const k of after) {
+      const sl = s.dir > 0 ? k.l <= s.sl : k.h >= s.sl;
+      if (!filled) { if (sl) { s.status = 'Invalidé'; s.done = true; break; } continue; }
+      if (sl) { s.status = s.hit ? 'TP' + s.hit + ' puis SL' : 'SL atteint'; s.done = true; alertOnce(s.id + 'sl', name(s.sym) + ' : Stop Loss atteint'); break; }
+      for (const n of [1, 2, 3]) if ((s.hit || 0) < n && (s.dir > 0 ? k.h >= s['tp' + n] : k.l <= s['tp' + n])) { s.hit = n; s.status = 'TP' + n + ' atteint'; alertOnce(s.id + 'tp' + n, name(s.sym) + ' : TP' + n + ' atteint'); }
+      if (s.hit === 3) { s.done = true; break; }
+    }
+    if (!s.done && after.length > (filled ? 96 : 6)) { s.done = true; if (!s.hit) s.status = 'Expiré'; }
+  }
+  const g = current();
+  if (g.status !== 'none') {
+    const id = [S.symbol, S.tf, S.strat, g.t].join('|');
+    if (!list.some(s => s.id === id)) {
+      const status = g.status === 'confirmed' ? 'Confirmé' : 'En attente';
+      list.unshift({ id, sym: S.symbol, tf: S.tf, strat: S.strat, t: g.t, dir: g.dir, entry: g.entry, sl: g.sl, tp1: g.tp1, tp2: g.tp2, tp3: g.tp3, status, pip });
+      if (status === 'Confirmé') alertOnce(id, name(S.symbol) + ' : signal ' + (g.dir > 0 ? 'BUY' : 'SELL') + ' confirmé (' + S.tf + ')');
+    }
+  }
+  store.set('signals', list.slice(0, 200));
+  const i = x.d.length - 1, key = S.symbol + S.tf + x.d[i].t, ev = x.st.events.find(e => e.i === i), sw = x.st.sweeps.find(e => e.i === i);
+  if (ev) alertOnce(key + 'ev', name(S.symbol) + ' ' + S.tf + ' : cassure de structure ' + ev.type + (ev.dir > 0 ? ' haussière' : ' baissière'));
+  if (sw) alertOnce(key + 'sw', name(S.symbol) + ' ' + S.tf + ' : balayage de liquidité ' + sw.side);
+  if (x.d[i].h - x.d[i].l > 2.5 * x.atr[i]) alertOnce(key + 'vol', name(S.symbol) + ' : forte volatilité');
+  const prev = E.trend(x, i - 1).dir, cur = E.trend(x, i).dir; if (prev !== cur) alertOnce(key + 'tr', name(S.symbol) + ' ' + S.tf + ' : changement de tendance');
+}
+function watchPrice() {
+  const s = store.get('signals', []).find(s => s.sym === S.symbol && !s.done && s.status === 'En attente'), x = ana[S.tf] && ana[S.tf].x;
+  if (s && x && Math.abs(price - s.entry) < 0.3 * x.atr[x.atr.length - 1]) alertOnce(s.id + 'near', name(s.sym) + ' : le prix approche de la zone d’entrée');
+}
+function alertOnce(key, text) {
+  const seen = store.get('alerts', []); if (seen.includes(key)) return; seen.push(key); store.set('alerts', seen.slice(-300)); toast(text);
+  if ('Notification' in window && Notification.permission === 'granted') navigator.serviceWorker?.ready.then(r => r.showNotification(text)).catch(() => {});
+}
+let tt; function toast(t) { const e = $('#toast'); e.textContent = t; e.style.display = 'block'; clearTimeout(tt); tt = setTimeout(() => e.style.display = 'none', 5000); }
+
+function runBacktest(strat = S.strat) {
+  const h = HIGHER[S.tf]; if (!ana[S.tf] || !h || !ana[h]) return null;
+  const trades = E.backtest(ana[S.tf].x, { x: ana[h].x, sec: TFS[h] }, TFS[S.tf], { strat, spread: spreadOf(S.symbol), slippage: spreadOf(S.symbol) / 3, rr: S.rr });
+  return { trades, m: E.metrics(trades) };
+}
+function confidence() {
+  const key = [S.symbol, S.tf, S.strat, S.rr, ana[S.tf]?.x.d.length, ana[S.tf]?.x.d.at(-1).t].join();
+  if (!bt || bt.key !== key) { const r = runBacktest(); if (!r) return { text: 'Non calculable' }; bt = { key, ...r }; }
+  const m = bt.m; if (m.n < 30) return { m, text: 'Aucune estimation : ' + m.n + ' cas seulement (30 minimum)' };
+  const [a, b] = E.wilson(m.tp1, m.n);
+  return { m, text: 'TP1 touché avant le SL : ' + Math.round(m.tp1 * 100) + ' % (IC 95 % : ' + Math.round(a * 100) + '–' + Math.round(b * 100) + ' %, ' + m.n + ' cas). Espérance à ' + S.rr + 'R, coûts inclus : ' + m.exp.toFixed(2) + ' R' };
+}
+const convOf = () => S.symbol.endsWith('JPY') ? (usdjpy ? 1 / usdjpy : NaN) : 1;
+const size = g => E.position({ balance: +S.balance, riskPct: +S.riskPct, entry: g.entry, sl: g.sl, tp: g.tp2, contract: contractOf(S.symbol), conv: convOf(), minLot: minLotOf(S.symbol), leverage: +S.leverage });
+
+function signalCard() {
+  const g = current();
+  if (g.status === 'none') return `<div class="card warn"><h2>Signal ${S.tf} · ${E.STRATEGIES[S.strat]}</h2><div class="big ac">NO TRADE</div><p>${esc(g.reason)}</p></div>`;
+  const c = confidence(), p = size(g), buy = g.dir > 0, med = bt && bt.trades.length ? [...bt.trades].map(t => t.bars).sort((a, b) => a - b)[bt.trades.length >> 1] : null;
+  const rows = [['Actif', name(S.symbol)], ['Prix actuel', fmt(price)], [g.status === 'confirmed' ? 'Entrée' : 'Entrée (ordre à surveiller)', fmt(g.entry)], ['Stop Loss', fmt(g.sl)], ['TP1 (1R)', fmt(g.tp1)], ['TP2 (2R)', fmt(g.tp2)], ['TP3 (3R)', fmt(g.tp3)], ['Risque / rendement', '1:1 · 1:2 · 1:3'], ['Confirmation', S.tf + ' + ' + HIGHER[S.tf]], ['Durée typique passée', med ? '≈ ' + dur(med * TFS[S.tf]) : '—'], ['Bougie analysée', when(g.t)]];
+  const risk = !p ? '' : p.ok ? `<p>Lot maximal : <b>${p.lot}</b> · perte au SL ${money(p.loss)} · gain à TP2 ${money(p.gain)}</p>` : `<p class="dn"><b>Ne pas prendre ce trade avec ${esc(S.balance)} $.</b> Le lot minimum ${minLotOf(S.symbol)} risque ${money(p.loss)} (${p.lossPct.toFixed(0)} % du compte). Solde nécessaire à ${esc(S.riskPct)} % : ${money(p.minBalance)}.</p>`;
+  return `<div class="card ${p && p.ok ? (buy ? 'good' : 'bad') : 'warn'}"><h2>${g.status === 'confirmed' ? 'Signal confirmé' : 'Signal en attente de confirmation'}</h2><div class="big ${cls(g.dir)}">${buy ? 'BUY ▲' : 'SELL ▼'}</div>
+  ${g.waitFor ? `<p class="ac">Attendre ${g.waitFor}.</p>` : ''}${rows.map(r => `<div class="row"><span>${r[0]}</span><span>${r[1]}</span></div>`).join('')}${risk}
+  <p class="sm"><b>Statistique :</b> ${c.text}</p><p class="sm"><b>Raisons :</b> ${g.why.map(esc).join(' · ')}</p><p class="sm"><b>Annulation :</b> ${g.cancel}</p><p class="sm mu">Prix du flux Deriv : vérifiez le prix et le spread dans MT5 avant toute entrée.</p></div>`;
+}
+const dur = s => s < 3600 ? Math.round(s / 60) + ' min' : s < 86400 ? (s / 3600).toFixed(1) + ' h' : (s / 86400).toFixed(1) + ' j';
+
+/* ---------- Sessions ---------- */
+const SESS = [['Sydney', 'Australia/Sydney', 7, 16], ['Tokyo', 'Asia/Tokyo', 9, 18], ['Londres', 'Europe/London', 8, 17], ['New York', 'America/New_York', 8, 17]];
+function zoneParts(tz, date = new Date()) { const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', weekday: 'short' }).formatToParts(date).map(x => [x.type, x.value])); return p; }
+function zoned(tz, hour) { const p = zoneParts(tz), offset = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute) - Math.floor(Date.now() / 60000) * 60000; return new Date(Date.UTC(p.year, p.month - 1, p.day, hour) - offset); }
+function sessions() { return SESS.map(([n, tz, a, b]) => { const p = zoneParts(tz), we = p.weekday === 'Sat' || p.weekday === 'Sun'; return { n, open: zoned(tz, a), close: zoned(tz, b), active: !we && +p.hour >= a && +p.hour < b, local: String(p.hour).padStart(2, '0') + ':' + String(p.minute).padStart(2, '0') }; }); }
+const hm = d => d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+
+/* Force du dollar : variation D1 moyenne sur 4 paires (ce n'est pas le DXY) */
+let usd = null;
+async function dollar() { try { let s = 0; for (const [p, sign] of [['frxEURUSD', -1], ['frxGBPUSD', -1], ['frxAUDUSD', -1], ['frxUSDJPY', 1]]) { const d = await candles(p, 86400, 2); s += sign * (d.at(-1).c / d.at(-2).c - 1) * 100; } usd = s / 4; } catch { usd = null; } }
+
+/* ---------- Écrans ---------- */
+const rowsHtml = a => a.map(r => `<div class="row"><span>${r[0]}</span><span>${r[1]}</span></div>`).join('');
+const card = (t, b, c = '') => `<div class="card ${c}"><h2>${t}</h2>${b}</div>`;
+function mood() { let s = 0, w = 0; const f = []; for (const tf in ana) { const t = ana[tf].trend; if (!t.ok) continue; s += t.score * WEIGHT[tf]; w += WEIGHT[tf]; f.push(tf + ' ' + (t.score > 0 ? '+' : '') + t.score); } return w ? { v: s / w, label: E.sentiment(s / w), f } : null; }
+const VIEWS = {
+  home() {
+    const m = mood(), x = ana[S.tf]?.x, a = x ? x.atr.at(-1) : null, d = day(), active = sessions().filter(s => s.active).map(s => s.n);
+    return signalCard() + card('Marché', rowsHtml([['Tendance ' + S.tf, ana[S.tf] ? `<span class="${cls(ana[S.tf].trend.dir)}">${ana[S.tf].trend.label}</span>` : '—'], ['Direction privilégiée', m ? (m.v > 1.5 ? '<span class="up">Achat</span>' : m.v < -1.5 ? '<span class="dn">Vente</span>' : 'Aucune') : '—'], ['Sentiment technique', m ? m.label : '—'], ['ATR ' + S.tf, fmt(a)], ['Volatilité', x ? (a > 1.3 * x.atr.slice(-200).reduce((s, v) => s + v, 0) / Math.min(200, x.atr.length) ? '<span class="ac">Élevée</span>' : 'Normale') : '—'], ['Spread', liveSpread ? fmt(liveSpread) : fmt(spreadOf(S.symbol)) + ' (saisi)'], ['Force du dollar (jour)', usd === null ? '—' : `<span class="${cls(usd)}">${usd > 0 ? '+' : ''}${usd.toFixed(2)} %</span>`], ['Sessions ouvertes', active.join(', ') || 'Aucune'], ['Prochaine annonce saisie', S.newsAt ? new Date(S.newsAt).toLocaleString('fr-FR') : 'Non renseignée']]) + (m ? `<p class="sm mu">Scores par unité (−5 à +5) : ${m.f.join(' · ')}</p>` : ''))
+      + card('Mon risque du jour', rowsHtml([['Solde saisi', money(+S.balance)], ['Trades du jour', d.count + ' / ' + S.maxTrades], ['Résultat du jour', money(d.pnl)], ['Perte maximale du jour', money(S.balance * S.dailyPct / 100)]]));
+  },
+  chart() { return `<div class="chips">${Object.keys(TFS).map(t => `<button data-tf="${t}" class="${t === chartTf ? 'on' : ''}">${t}</button>`).join('')}</div><div class="chips">${Object.entries(LAYERS).map(([k, v]) => `<button data-layer="${k}" class="${layers[k] ? 'on' : ''}">${v}</button>`).join('')}</div><canvas id="cv"></canvas><div class="chips" style="margin-top:8px"><button data-z="0.7">Zoom +</button><button data-z="1.4">Zoom −</button><button data-z="0">Revenir au présent</button></div>`; },
+  analysis() {
+    const main = ana[HIGHER[S.tf]]?.trend.dir;
+    const rows = Object.keys(TFS).reverse().map(tf => { const a = ana[tf]; if (!a) return `<tr><td>${tf}</td><td colspan="4" class="mu">indisponible</td></tr>`; const x = a.x, ev = x.st.events.at(-1); return `<tr><td>${tf}</td><td class="${cls(a.trend.dir)}">${a.trend.label}${main && a.trend.dir === -main ? ' ⚠' : ''}</td><td>${x.rsi.at(-1)?.toFixed(0) ?? '—'}</td><td>${x.adx.at(-1)?.toFixed(0) ?? '—'}</td><td>${ev ? ev.type + (ev.dir > 0 ? ' ▲' : ' ▼') : '—'}</td></tr>`; }).join('');
+    const a = ana[S.tf]; let detail = '';
+    if (a) { const x = a.x, i = x.d.length - 1, bb = E.bollinger(x.c)[i], p = E.pattern(x.d, i), pv = x.pv.slice(-6).map(v => v.label + ' ' + fmt(v.p)).join(' · ');
+      detail = card('Détail ' + S.tf, rowsHtml([['EMA20 / 50 / 200', [x.e20, x.e50, x.e200].map(e => fmt(e[i])).join(' / ')], ['RSI 14', x.rsi[i]?.toFixed(1)], ['MACD (histogramme)', fmt(x.macd.hist[i], pip + 1)], ['ATR 14', fmt(x.atr[i])], ['Bollinger', bb ? fmt(bb.l) + ' – ' + fmt(bb.u) : '—'], ['Dernier chandelier', p ? p.name : 'Aucun motif net']]) + `<p class="sm">${a.trend.factors.join('<br>')}</p><p class="sm mu">Derniers pivots : ${pv}</p>`); }
+    return card('Multi-unités de temps', `<table><tr><th>UT</th><th>Tendance</th><th>RSI</th><th>ADX</th><th>Structure</th></tr>${rows}</table><p class="sm mu">⚠ = contredit l’unité supérieure ${HIGHER[S.tf] || ''}.</p>`) + detail;
+  },
+  forecast() {
+    const a = ana[S.tf]; if (!a) return card('Prévisions', 'Données indisponibles.');
+    const x = a.x, st = x.st.state.at(-1), atr = x.atr.at(-1), lv = E.levels(x.pv, price, 0.5 * atr, 12);
+    const tg = d => { const l = lv.filter(v => (v.p - (d > 0 ? st.H : st.L)) * d > 0).map(v => v.p).sort((p, q) => (p - q) * d).slice(0, 2); return l.length ? l.map(v => fmt(v)).join(', ') : fmt((d > 0 ? st.H : st.L) + d * 2 * atr) + ' (projection 2 ATR)'; };
+    const sc = d => { const T = d > 0 ? st.H : st.L, I = d > 0 ? st.L : st.H; return T === null || I === null ? 'Pas assez de pivots.' : rowsHtml([['Condition', 'Clôture ' + S.tf + (d > 0 ? ' au-dessus de ' : ' sous ') + fmt(T)], ['Objectifs', tg(d)], ['Invalidation', 'Clôture ' + (d > 0 ? 'sous ' : 'au-dessus de ') + fmt(I)]]); };
+    const f = E.frequency(x, a.trend.dir), pc = v => f.n ? Math.round(100 * v / f.n) + ' %' : '—';
+    return card('Scénario haussier', sc(1), 'good') + card('Scénario baissier', sc(-1), 'bad') + card('Scénario neutre : ne rien faire', `<p>Tant que le prix reste entre ${fmt(st.L)} et ${fmt(st.H)} sans clôture hors de cette zone, ou si l’ADX est sous 18 (actuel : ${x.adx.at(-1)?.toFixed(0)}), ou autour d’une annonce majeure.</p>`, 'warn')
+      + card('Fréquences observées dans le passé', f.n < 30 ? `<p>Échantillon insuffisant (${f.n} cas).</p>` : rowsHtml([['+1 ATR touché en premier', pc(f.up)], ['−1 ATR touché en premier', pc(f.down)], ['Ni l’un ni l’autre / ambigu', pc(f.none)]]) + `<p class="sm mu">Méthode : ${f.n} moments passés non chevauchants où la tendance ${S.tf} était la même qu’aujourd’hui ; horizon 20 bougies (${dur(20 * TFS[S.tf])}). Ce sont des fréquences sur l’historique chargé, pas une certitude ni une garantie pour la suite.</p>`);
+  },
+  signals() { const list = store.get('signals', []); return signalCard() + card('Historique', list.length ? `<table><tr><th>Actif / heure</th><th>Sens</th><th>Entrée</th><th>Statut</th></tr>${list.slice(0, 50).map(s => `<tr><td>${name(s.sym)} ${s.tf}<br><span class="mu sm">${when(s.t)}</span></td><td class="${cls(s.dir)}">${s.dir > 0 ? 'BUY' : 'SELL'}</td><td>${fmt(s.entry, s.pip)}</td><td>${s.status}</td></tr>`).join('')}</table><p class="sm mu">Statuts mis à jour seulement pour l’actif affiché, application ouverte.</p>` : '<p class="mu">Aucun signal enregistré.</p>'); },
+  risk() { const g = current(), h = g.status !== 'none' ? g : null;
+    return card('Calculateur de position · ' + name(S.symbol), `<div class="chips">${[5, 10, 15, 20, 50, 100].map(v => `<button data-bal="${v}" class="${+S.balance === v ? 'on' : ''}">${v} $</button>`).join('')}</div>
+    <div class="grid">${[['balance', 'Solde ($)', S.balance], ['riskPct', 'Risque par trade (%)', S.riskPct], ['leverage', 'Levier (1:x)', S.leverage]].map(f => `<div><label>${f[1]}</label><input inputmode="decimal" data-set="${f[0]}" value="${esc(f[2])}"></div>`).join('')}
+    <div><label>Entrée</label><input inputmode="decimal" id="rE" value="${fmt(h ? h.entry : price).replace('—', '')}"></div><div><label>Stop Loss</label><input inputmode="decimal" id="rS" value="${h ? fmt(h.sl) : ''}"></div><div><label>Take Profit</label><input inputmode="decimal" id="rT" value="${h ? fmt(h.tp2) : ''}"></div></div><div id="rOut"></div>`); },
+  calendar() { return card('Bloquer les signaux autour d’une annonce', `<p class="sm">Recopiez l’heure de la prochaine annonce importante (l’application ne peut pas lire le calendrier intégré). Aucun signal 30 min avant et après.</p><input type="datetime-local" data-set="newsAt" value="${esc(S.newsAt)}">`) + '<div class="tv" id="tv"></div>' + card('Effet habituel sur l’or (tendance, pas une règle)', rowsHtml([['CPI, PPI, PCE plus forts que prévu', 'Dollar et taux montent : pression baissière'], ['NFP fort, chômage en baisse', 'Pression baissière'], ['PIB plus faible que prévu', 'Plutôt favorable à l’or'], ['Fed restrictive (FOMC, discours)', 'Pression baissière'], ['Baisse des taux attendue', 'Plutôt haussier'], ['Rendements US et DXY en hausse', 'Pression baissière'], ['Tensions géopolitiques', 'Souvent haussier (valeur refuge)']])) + '<p class="sm"><a class="ac" href="https://www.federalreserve.gov/newsevents.htm" target="_blank" rel="noopener">Communiqués officiels de la Fed</a></p>'; },
+  news() { return '<p class="sm mu">Fil fourni par TradingView (source et heure sur chaque titre).</p><div class="tv" id="tv"></div>'; },
+  sessions() { const s = sessions(), ov = s[2].active && s[3].active; return card('Sessions (heure de votre téléphone)', `<table><tr><th>Place</th><th>Heure sur place</th><th>Ouvre</th><th>Ferme</th></tr>${s.map(v => `<tr><td>${v.active ? '<span class="up">●</span>' : '<span class="mu">○</span>'} ${v.n}</td><td>${v.local}</td><td>${hm(v.open)}</td><td>${hm(v.close)}</td></tr>`).join('')}</table><p class="sm">Londres + New York : ${hm(s[3].open)} – ${hm(s[2].close)} ${ov ? '<b class="ac">(en cours, volatilité souvent élevée)</b>' : ''}</p><p class="sm mu">Changements d’heure pris en compte. Jours fériés non pris en compte.</p>`); },
+  backtest() {
+    const n = ana[S.tf]?.x.d.length || 0, rows = Object.entries(E.STRATEGIES).map(([k, v]) => { const r = runBacktest(k); return r ? [v, r] : null; }).filter(Boolean);
+    const m = (l, f) => `<tr><td>${l}</td>${rows.map(r => `<td>${f(r[1].m)}</td>`).join('')}</tr>`;
+    const group = (label, key) => { const g = {}; (rows.find(r => r[0] === E.STRATEGIES[S.strat])?.[1].trades || []).forEach(t => (g[key(t)] = g[key(t)] || []).push(t)); return card(label, `<table><tr><th></th><th>Trades</th><th>Gagnants</th><th>Espérance</th></tr>${Object.entries(g).map(([k, v]) => { const x = E.metrics(v); return `<tr><td>${k}</td><td>${x.n}</td><td>${Math.round(x.winRate * 100)} %</td><td class="${cls(x.exp)}">${x.exp.toFixed(2)} R</td></tr>`; }).join('')}</table>`); };
+    return card(`Backtest ${name(S.symbol)} ${S.tf}`, `<p class="sm mu">${n} bougies réelles${n ? ' du ' + when(ana[S.tf].x.d[0].t) + ' au ' + when(ana[S.tf].x.d.at(-1).t) : ''}. Coûts : spread ${spreadOf(S.symbol)} + glissement. Sortie à ${S.rr}R, au SL ou après 96 bougies.</p><button class="btn" id="more">Charger plus d’historique</button>
+    <table><tr><th></th>${rows.map(r => `<th>${r[0]}</th>`).join('')}</tr>${m('Trades', x => x.n)}${m('Réussite', x => Math.round(x.winRate * 100) + ' %')}${m('Profit factor', x => isFinite(x.pf) ? x.pf.toFixed(2) : '∞')}${m('Drawdown max', x => x.dd.toFixed(1) + ' R')}${m('Gain moyen', x => x.avgWin.toFixed(2) + ' R')}${m('Perte moyenne', x => x.avgLoss.toFixed(2) + ' R')}${m('Espérance', x => `<span class="${cls(x.exp)}">${x.exp.toFixed(2)} R</span>`)}${m('Total', x => x.total.toFixed(1) + ' R')}</table>
+    <p class="sm">Une espérance négative ou proche de zéro signifie : ne pas trader cette stratégie avec de l’argent réel. Moins de 100 trades ne prouve rien.</p>`) + group('Par session', t => t.session) + group('Par sens', t => t.dir > 0 ? 'Achats' : 'Ventes') + group('Par mois', t => new Date(t.t * 1000).toISOString().slice(0, 7));
+  },
+  journal() {
+    const j = store.get('journal', []), since = d => j.filter(t => Date.now() - new Date(t.date) < d * 864e5 && t.pnl !== ''), sum = a => a.reduce((s, t) => s + (+t.pnl || 0), 0);
+    const err = {}; j.forEach(t => (t.errors || []).forEach(e => { err[e] = err[e] || { n: 0, p: 0 }; err[e].n++; err[e].p += +t.pnl || 0; }));
+    const yes = j.filter(t => t.plan === 'oui'), no = j.filter(t => t.plan === 'non');
+    const g = current(), pre = g.status !== 'none' ? g : null;
+    return card('Bilan', rowsHtml([['Aujourd’hui', money(day().pnl)], ['7 jours', money(sum(since(7))) + ' · ' + since(7).length + ' trades'], ['30 jours', money(sum(since(30))) + ' · ' + since(30).length + ' trades'], ['Plan respecté', yes.length + ' trades · ' + money(sum(yes))], ['Plan non respecté', no.length + ' trades · ' + money(sum(no))]]) + Object.entries(err).sort((a, b) => a[1].p - b[1].p).map(([k, v]) => `<p class="sm dn">Erreur « ${esc(k)} » : ${v.n} fois, résultat ${money(v.p)}</p>`).join(''))
+    + card('Nouveau trade', `<form id="jf"><div class="grid">${[['asset', 'Actif', name(S.symbol)], ['dir', 'Sens (BUY/SELL)', pre ? (pre.dir > 0 ? 'BUY' : 'SELL') : ''], ['entry', 'Entrée', pre ? fmt(pre.entry) : ''], ['sl', 'SL', pre ? fmt(pre.sl) : ''], ['tp', 'TP', pre ? fmt(pre.tp2) : ''], ['lot', 'Lot', '0.01'], ['pnl', 'Gain/perte ($, vide si ouvert)', ''], ['risk', 'Risque au SL ($)', '']].map(f => `<div><label>${f[1]}</label><input name="${f[0]}" value="${f[2]}"></div>`).join('')}</div>
+    <label>Motif d’entrée</label><textarea name="why" rows="2"></textarea><label>Plan respecté ?</label><select name="plan"><option value="oui">Oui</option><option value="non">Non</option></select>
+    <label>Erreurs</label>${['Sans stop loss', 'Stop déplacé', 'Lot trop gros', 'Entrée par peur de rater', 'Revanche après une perte', 'Contre la tendance', 'Pendant une annonce', 'Sortie trop tôt'].map(e => `<label><input type="checkbox" name="errors" value="${e}" style="width:auto;min-height:0"> ${e}</label>`).join('')}
+    <label>Leçon à retenir</label><textarea name="lesson" rows="2"></textarea><label>Capture du graphique</label><input type="file" name="shot" accept="image/*"><p></p><button class="btn go">Enregistrer</button></form>`)
+    + j.map(t => card(`${new Date(t.date).toLocaleString('fr-FR')} · ${esc(t.asset)} ${esc(t.dir)}`, `<p>Entrée ${esc(t.entry)} · SL ${esc(t.sl)} · TP ${esc(t.tp)} · lot ${esc(t.lot)} · <b class="${cls(+t.pnl)}">${t.pnl === '' ? 'ouvert' : esc(t.pnl) + ' $'}</b></p><p class="sm">${esc(t.why)} ${esc(t.lesson)}</p>${t.shot ? `<img class="shot" src="${esc(t.shot)}" alt="Capture">` : ''}<p>${t.pnl === '' ? `<button class="btn" data-close="${t.id}">Saisir le résultat</button> ` : ''}<button class="btn" data-del="${t.id}">Supprimer</button></p>`)).join('');
+  },
+  settings() {
+    const inp = (k, l, v) => `<label>${l}</label><input inputmode="decimal" data-set="${k}" value="${esc(v)}">`;
+    const all = catalog.length ? catalog.map(c => [c.s, c.n]) : Object.entries(SYMS);
+    return card('Stratégie et risque', `<label>Stratégie</label><select data-set="strat">${Object.entries(E.STRATEGIES).map(([k, v]) => `<option value="${k}" ${k === S.strat ? 'selected' : ''}>${v}</option>`).join('')}</select>${inp('rr', 'Sortie du backtest (multiple de R)', S.rr)}${inp('dailyPct', 'Perte maximale par jour (%)', S.dailyPct)}${inp('maxTrades', 'Trades maximum par jour', S.maxTrades)}`)
+    + card(name(S.symbol) + ' : à vérifier dans MT5', `${inp('contract', 'Taille du contrat (1 lot)', contractOf(S.symbol))}${inp('minLot', 'Lot minimum', minLotOf(S.symbol))}${inp('spread', 'Spread (en prix)', spreadOf(S.symbol))}<p class="sm mu">MT5 › Cotations › appui long sur le symbole › Spécification. Sur un compte cent, saisissez aussi le solde converti en dollars.</p>`)
+    + card('Actifs suivis', `${S.watch.map(s => `<div class="row"><span>${esc(name(s))}</span><span><button class="btn" data-rm="${esc(s)}">Retirer</button></span></div>`).join('')}<label>Ajouter</label><select id="add"><option value="">Choisir…</option>${all.filter(a => !S.watch.includes(a[0])).map(a => `<option value="${esc(a[0])}">${esc(a[1])}</option>`).join('')}</select>`)
+    + card('Alertes', '<button class="btn" id="notif">Autoriser les notifications</button><p class="sm mu">Elles ne fonctionnent que lorsque l’application est ouverte. Sur iPhone, installez-la d’abord sur l’écran d’accueil.</p>')
+    + card('Sauvegarde et synchronisation', '<button class="btn" id="exp">Exporter</button><label>Importer une sauvegarde</label><input type="file" id="imp" accept="application/json">');
+  }
+};
+const NAV = [['home', 'Tableau'], ['chart', 'Graphique'], ['signals', 'Signaux'], ['risk', 'Risque'], ['menu', 'Plus']];
+VIEWS.menu = () => [['analysis', 'Analyse du marché'], ['forecast', 'Prévisions'], ['calendar', 'Calendrier économique'], ['news', 'Actualités'], ['sessions', 'Sessions'], ['backtest', 'Backtesting'], ['journal', 'Journal'], ['settings', 'Paramètres']].map(v => `<p style="margin-bottom:8px"><button class="btn" style="width:100%;text-align:left" data-go="${v[0]}">${v[1]}</button></p>`).join('');
+
+function render() {
+  $('#nav').innerHTML = NAV.map(n => `<button data-go="${n[0]}" class="${n[0] === view ? 'on' : ''}">${n[1]}</button>`).join('');
+  try { $('#view').innerHTML = (loading && !['journal', 'settings', 'sessions', 'calendar', 'news', 'menu'].includes(view)) ? card('Chargement', 'Récupération des données de marché…') : VIEWS[view](); }
+  catch (e) { $('#view').innerHTML = card('Erreur', esc(e.message), 'bad'); return; }
+  if (view === 'chart') setupChart(); if (view === 'risk') calcRisk();
+  if (view === 'calendar') widget('events', { colorTheme: 'dark', isTransparent: false, width: '100%', height: '100%', locale: 'fr', importanceFilter: '0,1', countryFilter: 'us,eu,gb,jp,au' });
+  if (view === 'news') widget('timeline', { colorTheme: 'dark', isTransparent: false, width: '100%', height: '100%', locale: 'fr', displayMode: 'regular', feedMode: 'all_symbols' });
+}
+function widget(kind, cfg) { const box = $('#tv'); if (!box) return; box.innerHTML = '<div class="tradingview-widget-container" style="height:100%"><div class="tradingview-widget-container__widget"></div></div>'; const s = document.createElement('script'); s.src = 'https://s3.tradingview.com/external-embedding/embed-widget-' + kind + '.js'; s.async = true; s.textContent = JSON.stringify(cfg); s.onerror = () => box.textContent = 'Widget TradingView indisponible.'; box.firstChild.appendChild(s); }
+function calcRisk() {
+  const out = $('#rOut'); if (!out) return; const n = id => parseFloat(String($(id).value).replace(',', '.'));
+  const p = E.position({ balance: +S.balance, riskPct: +S.riskPct, entry: n('#rE'), sl: n('#rS'), tp: n('#rT') || null, contract: contractOf(S.symbol), conv: convOf(), minLot: minLotOf(S.symbol), leverage: +S.leverage });
+  if (!p) { out.innerHTML = '<p class="mu">Saisissez l’entrée et le stop.</p>'; return; }
+  const open = store.get('journal', []).filter(t => t.pnl === '').reduce((s, t) => s + (+t.risk || 0), 0);
+  out.innerHTML = (p.ok ? `<p class="big up">Lot : ${p.lot}</p>` : `<p class="big dn">Capital insuffisant</p><p>Le lot minimum dépasse votre risque de ${esc(S.riskPct)} %. Solde nécessaire : ${money(p.minBalance)}.</p>`) + rowsHtml([['Perte au SL' + (p.ok ? '' : ' (lot minimum)'), money(p.loss) + ' (' + p.lossPct.toFixed(1) + ' %)'], ['Gain au TP', money(p.gain)], ['Ratio risque/rendement', p.rr ? '1:' + p.rr.toFixed(2) : '—'], ['Marge nécessaire', money(p.margin)], ['Valeur d’un mouvement de 1.0', money(p.unit)], ['Risque des positions ouvertes + ce trade', money(open + (p.ok ? p.loss : 0))]]) + (p.margin > S.balance ? '<p class="dn">Marge supérieure au solde.</p>' : '');
+}
+
+/* ---------- Graphique ---------- */
+const LAYERS = { ema: 'EMA', struct: 'Structure', zones: 'FVG / OB', lv: 'S/R · EQH/EQL', liq: 'Balayages', fib: 'Fibonacci', bb: 'Bollinger', chan: 'Canal', sig: 'Signal' };
+const layers = store.get('layers', { ema: true, struct: true, zones: true, sig: true });
+let chartTf = S.tf, zoom = 70, offset = 0;
+function setupChart() {
+  const cv = $('#cv'), pts = new Map(); let sx = 0, so = 0, dist = 0;
+  cv.onpointerdown = e => { cv.setPointerCapture(e.pointerId); pts.set(e.pointerId, e); sx = e.clientX; so = offset; dist = 0; };
+  cv.onpointermove = e => { if (!pts.has(e.pointerId)) return; pts.set(e.pointerId, e);
+    if (pts.size === 2) { const [a, b] = [...pts.values()], d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY); if (dist) zoom = Math.min(300, Math.max(20, zoom * dist / d)); dist = d; }
+    else offset = Math.max(0, so + Math.round((e.clientX - sx) / (cv.clientWidth / zoom))); draw(); };
+  cv.onpointerup = cv.onpointercancel = e => { pts.delete(e.pointerId); if (pts.size === 1) { const p = [...pts.values()][0]; sx = p.clientX; so = offset; } };
+  draw();
+}
+function draw() {
+  const cv = $('#cv'); if (!cv) return; const all = raw[chartTf], r = devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight; cv.width = W * r; cv.height = H * r;
+  const g = cv.getContext('2d'); g.scale(r, r); g.font = '10px system-ui';
+  if (!all || all.length < 30) { g.fillStyle = '#8b98a9'; g.fillText('Données indisponibles', 20, 30); return; }
+  const a = ana[chartTf]; offset = Math.min(offset, all.length - 20);
+  const n = Math.round(zoom), end = all.length - offset, start = Math.max(0, end - n), v = all.slice(start, end), pw = W - 58, ph = H - 18, bw = pw / (n + 4);
+  let lo = Math.min(...v.map(k => k.l)), hi = Math.max(...v.map(k => k.h)); const pad = (hi - lo) * 0.08 || 1; lo -= pad; hi += pad;
+  const X = i => (i - start + 0.5) * bw, Y = p => (hi - p) / (hi - lo) * ph;
+  const line = (x1, y1, x2, y2, c, dash = []) => { g.strokeStyle = c; g.setLineDash(dash); g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke(); g.setLineDash([]); };
+  const text = (t, x, y, c) => { g.fillStyle = c; g.fillText(t, x, y); };
+  const hline = (p, c, label, from = 0, dash = [4, 3]) => { if (p < lo || p > hi) return; line(Math.max(0, from), Y(p), pw, Y(p), c, dash); text(label, pw - g.measureText(label).width - 3, Y(p) - 2, c); };
+  for (let i = 0; i <= 5; i++) { const p = lo + (hi - lo) * i / 5; line(0, Y(p), pw, Y(p), '#1b2430'); text(fmt(p), pw + 4, Math.max(9, Y(p) + 3), '#8b98a9'); }
+  g.save(); g.beginPath(); g.rect(0, 0, pw, ph); g.clip();
+  if (a && layers.zones) {
+    const zone = (z, c, label) => { const from = Math.max(z.born, start); if (z.born >= end) return; g.fillStyle = c; g.fillRect(X(z.i), Y(z.hi), pw - X(z.i), Math.max(1, Y(z.lo) - Y(z.hi))); text(label, Math.max(2, X(from)), Y(z.hi) + 10, '#8b98a9'); };
+    E.fvgs(a.x.d).filter(z => z.end === null).slice(-5).forEach(z => zone(z, z.dir > 0 ? 'rgba(46,189,133,.14)' : 'rgba(246,70,93,.14)', 'FVG'));
+    a.x.st.blocks.filter(z => z.end === null).slice(-3).forEach(z => zone(z, 'rgba(212,169,73,.16)', z.dir > 0 ? 'OB demande' : 'OB offre'));
+  }
+  v.forEach((k, j) => { const i = start + j, c = k.c >= k.o ? '#2ebd85' : '#f6465d'; line(X(i), Y(k.h), X(i), Y(k.l), c); g.fillStyle = c; g.fillRect(X(i) - bw * .35, Y(Math.max(k.o, k.c)), bw * .7, Math.max(1, Math.abs(Y(k.o) - Y(k.c)))); });
+  const curve = (arr, c) => { g.strokeStyle = c; g.beginPath(); let on = false; for (let i = start; i < Math.min(end, arr.length); i++) { if (arr[i] === null) continue; on ? g.lineTo(X(i), Y(arr[i])) : g.moveTo(X(i), Y(arr[i])); on = true; } g.stroke(); };
+  if (a) {
+    const x = a.x, atr = x.atr.at(-1);
+    if (layers.ema) { curve(x.e20, '#4c9aff'); curve(x.e50, '#d4a949'); curve(x.e200, '#b57bff'); }
+    if (layers.bb) { const b = E.bollinger(x.c); curve(b.map(z => z && z.u), '#566'); curve(b.map(z => z && z.l), '#566'); }
+    if (layers.struct) { x.pv.filter(p => p.i >= start && p.i < end).forEach(p => text(p.label, X(p.i) - 7, Y(p.p) + (p.type === 'H' ? -4 : 12), '#c9d4e0'));
+      x.st.events.filter(e => e.i >= start && e.from < end).slice(-6).forEach(e => { const c = e.dir > 0 ? '#2ebd85' : '#f6465d'; line(X(e.from), Y(e.p), X(e.i), Y(e.p), c); text(e.type, (X(e.from) + X(e.i)) / 2 - 10, Y(e.p) - 3, c); }); }
+    if (layers.liq) x.st.sweeps.filter(e => e.i >= start && e.i < end).slice(-8).forEach(e => text('✕' + e.side, X(e.i) - 10, Y(e.dir < 0 ? x.d[e.i].h : x.d[e.i].l) + (e.dir < 0 ? -12 : 20), '#ff9f43'));
+    if (layers.lv) { E.levels(x.pv, x.c.at(-1), 0.5 * atr).forEach(l => hline(l.p, l.type === 'R' ? '#f6465d' : '#2ebd85', l.type + ' ×' + l.n)); E.equals(x.pv, 0.1 * atr).slice(-4).forEach(q => hline(q.p, '#4c9aff', q.type, X(q.a), [2, 2])); }
+    if (layers.fib) { const h = [...x.pv].reverse().find(p => p.type === 'H'), l = [...x.pv].reverse().find(p => p.type === 'L'); if (h && l) { const [from, to] = h.i > l.i ? [l, h] : [h, l]; [0, .382, .5, .618, .786, 1].forEach(f => hline(to.p - (to.p - from.p) * f, '#8b7a4a', 'Fib ' + f, X(from.i), [1, 3])); } }
+    if (layers.chan) { const N = Math.min(100, x.c.length), y = x.c.slice(-N), mx = (N - 1) / 2, my = y.reduce((s, q) => s + q, 0) / N, sl = y.reduce((s, q, i) => s + (i - mx) * (q - my), 0) / y.reduce((s, q, i) => s + (i - mx) ** 2, 0), sd = Math.sqrt(y.reduce((s, q, i) => s + (q - my - sl * (i - mx)) ** 2, 0) / N), i0 = x.c.length - N;
+      for (const k of [-2, 0, 2]) line(X(i0), Y(my - sl * mx + k * sd), X(x.c.length - 1), Y(my + sl * mx + k * sd), '#7a8aa0', k ? [] : [3, 3]); }
+    if (layers.sig && chartTf === S.tf) { const s = current(); if (s.status !== 'none') { hline(s.entry, '#d4a949', 'Entrée ' + fmt(s.entry), 0, []); hline(s.sl, '#f6465d', 'SL', 0, []); [1, 2, 3].forEach(i => hline(s['tp' + i], '#2ebd85', 'TP' + i, 0, [])); } }
+  }
+  g.restore();
+  if (price !== null && !offset) { g.fillStyle = '#d4a949'; g.fillRect(pw, Y(price) - 7, 58, 14); text(fmt(price), pw + 4, Y(price) + 3, '#111'); }
+  for (let j = 0; j < v.length; j += Math.ceil(n / 4)) text(when(v[j].t), X(start + j), H - 5, '#8b98a9');
+}
+
+/* ---------- Événements ---------- */
+function fillSelects() {
+  $('#sym').innerHTML = S.watch.map(s => `<option value="${esc(s)}" ${s === S.symbol ? 'selected' : ''}>${esc(name(s))}</option>`).join('');
+  $('#tf').innerHTML = Object.keys(HIGHER).map(t => `<option ${t === S.tf ? 'selected' : ''}>${t}</option>`).join('');
+}
+function shrink(file) { return new Promise(ok => { const img = new Image(), u = URL.createObjectURL(file); img.onload = () => { const k = Math.min(1, 700 / img.width), c = document.createElement('canvas'); c.width = img.width * k; c.height = img.height * k; c.getContext('2d').drawImage(img, 0, 0, c.width, c.height); URL.revokeObjectURL(u); ok(c.toDataURL('image/jpeg', .6)); }; img.onerror = () => ok(''); img.src = u; }); }
+document.addEventListener('click', async e => {
+  const b = e.target.closest('button'); if (!b) return; const d = b.dataset;
+  if (d.go) { view = d.go; if (view === 'chart') chartTf = S.tf; render(); scrollTo(0, 0); }
+  else if (d.tf) { chartTf = d.tf; offset = 0; render(); }
+  else if (d.layer) { layers[d.layer] = !layers[d.layer]; store.set('layers', layers); render(); }
+  else if (d.z !== undefined) { if (+d.z) zoom = Math.min(300, Math.max(20, zoom * d.z)); else offset = 0; draw(); }
+  else if (d.bal) { S.balance = +d.bal; save(); render(); }
+  else if (d.rm) { if (S.watch.length > 1) { S.watch = S.watch.filter(s => s !== d.rm); if (S.symbol === d.rm) { S.symbol = S.watch[0]; loadSymbol(); } save(); fillSelects(); render(); } }
+  else if (d.del) { if (confirm('Supprimer ce trade ?')) { store.set('journal', store.get('journal', []).filter(t => t.id != d.del)); render(); } }
+  else if (d.close) { const v = prompt('Gain ou perte en $ (ex. -1.20)'); const n = parseFloat((v || '').replace(',', '.')); if (isFinite(n)) { store.set('journal', store.get('journal', []).map(t => t.id == d.close ? { ...t, pnl: String(n) } : t)); render(); } }
+  else if (b.id === 'more') { const tf = S.tf, sym = S.symbol; b.textContent = 'Chargement…'; try { for (let k = 0; k < 3; k++) { const d0 = raw[tf]; const older = await candles(sym, TFS[tf], 5000, d0[0].t - 1); if (sym !== S.symbol || tf !== S.tf) return; const add = older.filter(c => c.t < raw[tf][0].t); if (!add.length) { toast('Plus d’historique disponible.'); break; } raw[tf] = add.concat(raw[tf]); }
+      const h = HIGHER[tf]; if (h !== 'W1') { const older = await candles(sym, TFS[h], 5000); if (older.length > raw[h].length) raw[h] = older; } } catch (err) { toast(err.message); } analyse(); render(); }
+  else if (b.id === 'notif') { if (!('Notification' in window)) return toast('Notifications indisponibles : installez l’application sur l’écran d’accueil.'); toast('Notifications : ' + await Notification.requestPermission()); }
+  else if (b.id === 'exp') { const data = JSON.stringify({ settings: S, journal: store.get('journal', []), signals: store.get('signals', []) }), a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([data], { type: 'application/json' })); a.download = 'trading-sauvegarde.json'; a.click(); }
+});
+document.addEventListener('change', async e => {
+  const t = e.target;
+  if (t.id === 'sym') { S.symbol = t.value; save(); offset = 0; loadSymbol(); }
+  else if (t.id === 'tf') { S.tf = chartTf = t.value; save(); loadSymbol(); }
+  else if (t.id === 'add' && t.value) { S.watch.push(t.value); save(); fillSelects(); render(); }
+  else if (t.id === 'imp' && t.files[0]) { try { const d = JSON.parse(await t.files[0].text()); if (!d.settings || !Array.isArray(d.journal)) throw 0; store.set('settings', d.settings); store.set('journal', d.journal); store.set('signals', d.signals || []); location.reload(); } catch { toast('Fichier de sauvegarde invalide.'); } }
+  else if (t.dataset.set) { const k = t.dataset.set;
+    if (k === 'strat' || k === 'newsAt') S[k] = t.value; else { const n = parseFloat(t.value.replace(',', '.')); if (!(n > 0)) return toast('Valeur invalide.'); if (['contract', 'minLot', 'spread'].includes(k)) S[k][S.symbol] = n; else S[k] = n; }
+    save(); if (view === 'risk') calcRisk(); }
+});
+document.addEventListener('input', e => { if (['rE', 'rS', 'rT'].includes(e.target.id)) calcRisk(); });
+document.addEventListener('submit', async e => {
+  e.preventDefault(); const f = new FormData(e.target), t = Object.fromEntries(f); t.errors = f.getAll('errors'); t.pnl = t.pnl.trim().replace(',', '.'); t.shot = t.shot && t.shot.size ? await shrink(t.shot) : ''; t.id = Date.now(); t.date = new Date().toISOString();
+  if (store.set('journal', [t, ...store.get('journal', [])])) { toast('Trade enregistré.'); render(); }
+});
+setInterval(() => { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ ping: 1 })); }, 30000);
+setInterval(() => { setStatus(loading ? 'Chargement…' : ''); if (view === 'sessions') render();
+  if (S.newsAt) { const m = (new Date(S.newsAt) - Date.now()) / 60000; if (m > 0 && m <= 30) alertOnce('news' + S.newsAt, 'Annonce importante dans moins de 30 minutes'); }
+  const p = zoneParts('America/New_York'); if (p.weekday === 'Fri' && +p.hour === 16 && +p.minute >= 30 && S.symbol !== 'cryBTCUSD') alertOnce('close' + p.day + p.month, 'Le marché ferme dans moins de 30 minutes'); }, 30000);
+/* au retour dans l'application, recharger pour ne pas garder de trous */
+document.addEventListener('visibilitychange', () => { if (!document.hidden && ws && ws.readyState === 1 && lastTick && now() - lastTick > 120) loadSymbol(); });
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+fillSelects(); render(); connect(); dollar(); setTimeout(dollar, 5000); setInterval(dollar, 600000);

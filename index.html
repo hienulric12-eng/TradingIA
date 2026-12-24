@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Trading IA">
+<meta name="theme-color" content="#0b0f14">
+<title>Trading Intelligence</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<style>
+:root{--bg:#0b0f14;--card:#121821;--line:#222c39;--tx:#e6edf3;--mu:#8b98a9;--up:#2ebd85;--dn:#f6465d;--ac:#d4a949}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--tx);font:15px/1.45 -apple-system,system-ui,sans-serif;padding:env(safe-area-inset-top) 0 calc(72px + env(safe-area-inset-bottom));font-variant-numeric:tabular-nums}
+header{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line);padding:8px 12px;display:flex;gap:8px;align-items:center}
+header .px{margin-left:auto;text-align:right}header .px b{font-size:20px}header small{display:block;font-size:11px;color:var(--mu)}
+main{padding:12px;max-width:900px;margin:auto}
+nav{position:fixed;bottom:0;left:0;right:0;background:var(--card);border-top:1px solid var(--line);display:flex;padding-bottom:env(safe-area-inset-bottom);z-index:5}
+nav button{flex:1;background:none;border:0;color:var(--mu);padding:14px 0;font-size:13px}nav button.on{color:var(--ac);font-weight:700}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:10px}
+h2{font-size:13px;color:var(--mu);text-transform:uppercase;letter-spacing:.06em;margin-bottom:8px}
+.row{display:flex;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:1px solid var(--line)}.row:last-child{border:0}.row span:first-child{color:var(--mu)}.row span:last-child{text-align:right}
+.up{color:var(--up)}.dn{color:var(--dn)}.mu{color:var(--mu)}.ac{color:var(--ac)}.big{font-size:22px;font-weight:700}.sm{font-size:12px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+button.btn,select,input,textarea{font:inherit;background:#0e141c;color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:9px 10px;min-height:42px}
+input,textarea{font-size:16px;width:100%}select{font-size:16px}
+button.btn.go{background:var(--ac);color:#111;border:0;font-weight:700;width:100%}
+label{display:block;font-size:12px;color:var(--mu);margin:8px 0 3px}
+.chips{display:flex;gap:6px;overflow-x:auto;padding-bottom:8px}.chips button{flex:none;background:var(--card);color:var(--mu);border:1px solid var(--line);border-radius:16px;padding:6px 12px;font-size:13px}.chips button.on{color:#111;background:var(--ac);border-color:var(--ac)}
+table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:6px 4px;border-bottom:1px solid var(--line);text-align:right}td:first-child,th:first-child{text-align:left}th{color:var(--mu);font-weight:500}
+canvas{width:100%;height:60vh;min-height:360px;touch-action:none;display:block;background:var(--card);border-radius:10px}
+.warn{border-color:var(--ac)}.bad{border-color:var(--dn)}.good{border-color:var(--up)}
+ul{padding-left:18px}
+#toast{position:fixed;left:12px;right:12px;bottom:calc(80px + env(safe-area-inset-bottom));background:var(--ac);color:#111;padding:10px 12px;border-radius:8px;display:none;z-index:9;font-weight:600}
+.tv{height:70vh;background:var(--card);border-radius:10px;overflow:hidden}
+img.shot{max-width:100%;border-radius:8px;margin-top:6px}
+</style>
+</head>
+<body>
+<header>
+  <select id="sym" aria-label="Actif"></select>
+  <select id="tf" aria-label="Unité de temps d'entrée"></select>
+  <div class="px"><b id="price">—</b><small id="status">Connexion…</small></div>
+</header>
+<main id="view"></main>
+<div id="toast" role="status"></div>
+<nav id="nav"></nav>
+<script src="engine.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
