@@ -24,13 +24,14 @@ h2{font-size:13px;color:var(--mu);text-transform:uppercase;letter-spacing:.06em;
 .row{display:flex;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:1px solid var(--line)}.row:last-child{border:0}.row span:first-child{color:var(--mu)}.row span:last-child{text-align:right}
 .up{color:var(--up)}.dn{color:var(--dn)}.mu{color:var(--mu)}.ac{color:var(--ac)}.big{font-size:22px;font-weight:700}.sm{font-size:12px}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+button{touch-action:manipulation}
 button.btn,select,input,textarea{font:inherit;background:#0e141c;color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:9px 10px;min-height:42px}
 input,textarea{font-size:16px;width:100%}select{font-size:16px}
 button.btn.go{background:var(--ac);color:#111;border:0;font-weight:700;width:100%}
 label{display:block;font-size:12px;color:var(--mu);margin:8px 0 3px}
 .chips{display:flex;gap:6px;overflow-x:auto;padding-bottom:8px}.chips button{flex:none;background:var(--card);color:var(--mu);border:1px solid var(--line);border-radius:16px;padding:6px 12px;font-size:13px}.chips button.on{color:#111;background:var(--ac);border-color:var(--ac)}
 table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:6px 4px;border-bottom:1px solid var(--line);text-align:right}td:first-child,th:first-child{text-align:left}th{color:var(--mu);font-weight:500}
-canvas{width:100%;height:60vh;min-height:360px;touch-action:none;display:block;background:var(--card);border-radius:10px}
+canvas{width:100%;height:54vh;min-height:340px;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;display:block;background:var(--card);border-radius:10px}
 .warn{border-color:var(--ac)}.bad{border-color:var(--dn)}.good{border-color:var(--up)}
 ul{padding-left:18px}
 #toast{position:fixed;left:12px;right:12px;bottom:calc(80px + env(safe-area-inset-bottom));background:var(--ac);color:#111;padding:10px 12px;border-radius:8px;display:none;z-index:9;font-weight:600}
@@ -48,6 +49,6 @@ img.shot{max-width:100%;border-radius:8px;margin-top:6px}
 <div id="toast" role="status"></div>
 <nav id="nav"></nav>
 <script src="engine.js"></script>
-<script src="app.js"></script>
+<script src="app.js?v=2"></script>
 </body>
 </html>
