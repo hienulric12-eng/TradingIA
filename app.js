@@ -10,7 +10,7 @@ const HIGHER = { M1: 'M15', M5: 'H1', M15: 'H1', M30: 'H4', H1: 'H4', H4: 'D1', 
 const WEIGHT = { W1: 2, D1: 3, H4: 3, H1: 2, M30: 1, M15: 1, M5: .5, M1: .25 };
 const S = Object.assign({ symbol: 'frxXAUUSD', tf: 'M15', strat: 'repli', balance: 10, riskPct: 2, dailyPct: 6, maxTrades: 2, leverage: 500, watch: Object.keys(SYMS), spread: {}, contract: {}, minLot: {}, newsAt: '', rr: 2 }, store.get('settings', {}));
 const save = () => store.set('settings', S);
-const VERSION = '2.2', cache = {}; /* données conservées séparément par instrument */
+const VERSION = '2.2.1', cache = {}; /* données conservées séparément par instrument */
 const FIRST = ['frxXAUUSD', 'OTC_NDX', 'OTC_DJI', 'OTC_SPC', 'frxEURUSD', 'frxGBPUSD', 'frxUSDJPY', 'cryBTCUSD'];
 const ALT = { OTC_DJI: /wall street|US ?30/i, OTC_NDX: /tech ?100|nasdaq/i, OTC_SPC: /US ?500|S&P/i, cryBTCUSD: /BTC/i };
 function resolveSymbols() { if (!catalog.length) return; for (const [id, re] of Object.entries(ALT)) { if (catalog.some(c => c.s === id)) continue; const m = catalog.find(c => re.test(c.n)); if (!m) continue;
@@ -302,13 +302,19 @@ function calcRisk() {
 const LAYERS = { sig: 'Signaux', lv: 'S/R · EQH/EQL', struct: 'Structure', ema: 'EMA', struct: 'Structure', zones: 'FVG / OB', liq: 'Balayages', fib: 'Fibonacci', bb: 'Bollinger', chan: 'Canal' };
 const layers = store.get('layers2', { sig: true, lv: true, struct: true, ema: true });
 let chartTf = S.tf, zoom = 70, offset = 0;
+const arrow = d => d > 0 ? '▲' : d < 0 ? '▼' : '►';
+function trendCard() {
+  const a = ana[chartTf]; if (!a) return card('Tendance du marché', 'Calcul en cours…');
+  const all = Object.keys(TFS).filter(t => ana[t]).map(t => `<span class="${cls(ana[t].trend.dir)}">${t}&nbsp;${arrow(ana[t].trend.dir)}</span>`).join(' · ');
+  return card('Tendance du marché · ' + name(S.symbol) + ' ' + chartTf, `<div class="big ${cls(a.trend.dir)}">${arrow(a.trend.dir)} ${a.trend.label}</div><p>${all}</p><p class="sm mu">▲ hausse · ▼ baisse · ► sans direction. Calculée sur les dernières bougies reçues.</p>`);
+}
 function under() {
   const box = $('#under'); if (!box) return;
-  if (!HIGHER[chartTf]) { box.innerHTML = card('W1', 'Lecture de la tendance seulement : pas de signal sur cette unité.'); return; }
+  if (!HIGHER[chartTf]) { box.innerHTML = box.shown = trendCard() + card('W1', 'Lecture de la tendance seulement : pas de signal sur cette unité.'); return; }
   const g = current();
   const html = loading ? card(name(S.symbol), 'Actualisation des données…') : g.status === 'none' ? card('Position ' + S.tf, `<b class="ac">NO TRADE</b> · ${esc(g.reason)}`, 'warn')
     : card('Position figée ' + S.tf, `<div class="big ${cls(g.pos.dir)}">${g.pos.dir > 0 ? 'BUY ▲' : 'SELL ▼'}</div>${rowsHtml(posRows(g.pos))}<p class="sm mu">${pct(g.pos.stats.win)} de gains sur ${g.pos.stats.n} trades passés. Aucune garantie.</p><p><button class="btn" data-go="signals">Détails et risque</button></p>`, g.pos.dir > 0 ? 'good' : 'bad');
-  if (box.shown !== html) box.innerHTML = box.shown = html;
+  const full = trendCard() + html; if (box.shown !== full) box.innerHTML = box.shown = full;
 }
 /* signaux passés : calculés sans regard vers le futur, une fois par analyse */
 function marks(a) {
