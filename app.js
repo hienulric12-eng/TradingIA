@@ -10,7 +10,7 @@ const HIGHER = { M1: 'M15', M5: 'H1', M15: 'H1', M30: 'H4', H1: 'H4', H4: 'D1', 
 const WEIGHT = { W1: 2, D1: 3, H4: 3, H1: 2, M30: 1, M15: 1, M5: .5, M1: .25 };
 const S = Object.assign({ symbol: 'frxXAUUSD', tf: 'M15', strat: 'repli', balance: 10, riskPct: 2, dailyPct: 6, maxTrades: 2, leverage: 500, watch: Object.keys(SYMS), spread: {}, contract: {}, minLot: {}, newsAt: '', rr: 2 }, store.get('settings', {}));
 const save = () => store.set('settings', S);
-const VERSION = '2.0', cache = {}; /* données conservées séparément par instrument */
+const VERSION = '2.2', cache = {}; /* données conservées séparément par instrument */
 const FIRST = ['frxXAUUSD', 'OTC_NDX', 'OTC_DJI', 'OTC_SPC', 'frxEURUSD', 'frxGBPUSD', 'frxUSDJPY', 'cryBTCUSD'];
 const ALT = { OTC_DJI: /wall street|US ?30/i, OTC_NDX: /tech ?100|nasdaq/i, OTC_SPC: /US ?500|S&P/i, cryBTCUSD: /BTC/i };
 function resolveSymbols() { if (!catalog.length) return; for (const [id, re] of Object.entries(ALT)) { if (catalog.some(c => c.s === id)) continue; const m = catalog.find(c => re.test(c.n)); if (!m) continue;
@@ -53,7 +53,7 @@ async function loadSymbol() {
   raw = C.raw; pip = C.pip; loading = true; ana = {}; price = null; liveSpread = null; bt = null; lastTick = 0; lastError = '';
   if (Object.keys(raw).length) analyse(); /* affichage immédiat du cache ; signaux bloqués tant que rien n'est frais */
   render(); setStatus('Chargement…');
-  const get = async tf => { try { const d = tf === 'W1' ? E.aggregateWeek(await candles(sym, 86400, 3000)) : await candles(sym, TFS[tf], tf === S.tf ? 5000 : 1000);
+  const get = async tf => { try { const d = tf === 'W1' ? E.aggregateWeek(await candles(sym, 86400, 3000)) : await candles(sym, TFS[tf], tf === S.tf || tf === HIGHER[S.tf] ? 5000 : 1000);
     if (my === gen) C.raw[tf] = d; } catch (e) { if (my === gen) lastError = tf + ' : ' + e.message; } };
   try {
     await call({ forget_all: 'ticks' }).catch(() => {});
@@ -71,7 +71,7 @@ function update() { if (view === 'chart' && $('#cv')) { under(); paint(); } else
 let raf = 0; function paint() { if (!raf) raf = requestAnimationFrame(() => { raf = 0; draw(); }); }
 function setTf(tf) {
   chartTf = tf; offset = 0;
-  if (HIGHER[tf]) { S.tf = tf; save(); bt = null; fillSelects(); if (!loading) updateSignals(); deepen(tf); }
+  if (HIGHER[tf]) { S.tf = tf; save(); bt = null; fillSelects(); if (!loading) updateSignals(); deepen(tf); deepen(HIGHER[tf]); }
   render();
 }
 async function deepen(tf) { const sym = S.symbol, C = cache[sym]; if (!C || tf === 'W1' || !C.raw[tf] || C.raw[tf].length > 1000) return;
@@ -94,48 +94,66 @@ function setStatus(txt) {
   $('#status').textContent = txt || (isClosed(S.symbol) ? 'Marché fermé' + (lastTick ? ' · dernier : ' + when(lastTick) : '') : '') || lastError || (age === null ? 'Aucune donnée' : age > 90 ? '⚠ Dernier prix : ' + when(lastTick) + ' (marché fermé ou flux arrêté)' : 'Temps réel Deriv · ' + new Date(lastTick * 1000).toLocaleTimeString('fr-FR'));
 }
 
-/* ---------- Signaux ---------- */
-function current() {
-  const h = HIGHER[S.tf]; if (!ana[S.tf] || !h || !ana[h]) return { status: 'none', reason: 'Données en cours de chargement ou insuffisantes.' };
-  const x = ana[S.tf].x, g = E.evaluate(x, x.d.length - 1, { x: ana[h].x, sec: TFS[h] }, TFS[S.tf], S.strat);
-  if (g.status === 'none') return g;
-  const block = blocker(g); return block ? { status: 'none', reason: block, hidden: g } : g;
+/* ---------- Positions figées ---------- */
+const posKey = () => [S.symbol, S.tf, S.strat].join('|');
+const ready = () => !loading && !!ana[S.tf] && !!ana[HIGHER[S.tf]];
+const openPos = () => store.get('positions', []).find(p => p.key === posKey() && !p.done);
+const costs = () => ({ strat: S.strat, spread: spreadOf(S.symbol), slippage: spreadOf(S.symbol) / 3, rr: S.rr, strict: true });
+function history() {
+  const x = ana[S.tf].x, h = HIGHER[S.tf], hx = ana[h].x;
+  const key = [posKey(), S.rr, spreadOf(S.symbol), x.d.length, x.d.at(-1).t, hx.d.length].join();
+  if (!bt || bt.key !== key) { const forming = (raw[S.tf] || []).find(k => k.t > x.d.at(-1).t);
+    const sim = E.simulate(x, { x: hx, sec: TFS[h] }, TFS[S.tf], { ...costs(), nextOpen: forming?.o }); bt = { key, ...sim, v: E.validate(sim.trades) }; }
+  return bt;
 }
-function blocker(g) {
-  if (now() - lastTick > 300) return 'Données non actualisées (marché fermé ou connexion coupée) : aucun signal.';
+/* Raisons de ne pas publier une nouvelle position */
+function blocker(p) {
+  if (now() - lastTick > 300) return 'Données non actualisées (marché fermé ou connexion coupée) : aucune position.';
   if (S.newsAt && Math.abs(new Date(S.newsAt) - Date.now()) < 30 * 60000) return 'Annonce économique importante à moins de 30 minutes : rester dehors.';
-  if ((liveSpread ?? spreadOf(S.symbol)) > 0.2 * g.risk) return 'Spread trop élevé par rapport au stop.';
-  if ((price - g.sl) * g.dir <= 0) return 'Scénario invalidé : le prix a déjà atteint le stop.';
-  if ((price - g.tp1) * g.dir >= 0) return 'Entrée trop tardive : le premier objectif est déjà touché.';
+  if ((liveSpread ?? spreadOf(S.symbol)) > 0.2 * p.risk) return 'Spread trop élevé par rapport au stop.';
+  if ((price - p.sl) * p.dir <= 0) return 'Scénario invalidé : le prix a déjà atteint le stop.';
+  if ((price - p.entry) * p.dir > 0.5 * p.risk) return 'Entrée trop tardive : le prix est déjà parti.';
   const d = day(); if (d.pnl <= -S.balance * S.dailyPct / 100) return 'Limite de perte du jour atteinte : arrêter pour aujourd’hui.';
   if (d.count >= S.maxTrades) return 'Nombre maximal de trades du jour atteint.';
   return null;
 }
 function day() { const k = new Date().toDateString(), j = store.get('journal', []).filter(t => new Date(t.date).toDateString() === k); return { count: j.length, pnl: j.reduce((s, t) => s + (+t.pnl || 0), 0) }; }
+function current() {
+  const pos = openPos(); if (pos) return { status: 'open', pos };
+  const none = (reason, extra) => ({ status: 'none', reason, ...extra });
+  if (!ready()) return none('Données en cours de chargement ou insuffisantes.');
+  const x = ana[S.tf].x, h = HIGHER[S.tf], b = history();
+  if (b.open) {
+    const past = store.get('positions', []).some(p => p.key === posKey() && p.t >= b.open.t);
+    if (!past) return none(!b.v.ok ? 'Configuration détectée, mais stratégie non validée sur ' + name(S.symbol) + ' ' + S.tf + ' : ' + b.v.reason + '.' : blocker(b.open) || 'Position en cours de publication.');
+  }
+  const g = E.evaluate(x, x.d.length - 1, { x: ana[h].x, sec: TFS[h] }, TFS[S.tf], S.strat);
+  if (g.status === 'pending') { const f = E.filter(x, x.d.length - 1, g); return none(f.length ? 'Filtre strict : ' + f.join(', ') + '.' : 'Configuration en préparation : attendre ' + g.waitFor + '.', { pending: f.length ? null : g }); }
+  return none(g.status === 'none' ? g.reason : 'Pas de nouvelle entrée pour le moment : attendre la prochaine configuration.');
+}
+function updatePositions() {
+  const list = store.get('positions', []); let changed = false;
+  for (const p of list) {
+    if (p.done || p.sym !== S.symbol) continue; const d = raw[p.tf]; if (!d || !d.length || loading) continue;
+    if (d[0].t > p.t) { p.done = true; p.result = 'Inconnu'; p.r = null; changed = true; continue; } /* trop ancienne pour les bougies chargées */
+    const f = E.follow(p, d);
+    if (f.hit1 && !p.hit1) { p.hit1 = true; changed = true; if (!f.done) alertOnce(p.id + 'tp1', name(p.sym) + ' : 1R atteint'); }
+    if (f.done) { Object.assign(p, { done: true, result: f.result, r: f.r }); changed = true; alertOnce(p.id + 'end', name(p.sym) + ' : position terminée (' + f.result + ')'); }
+  }
+  if (changed) store.set('positions', list);
+}
+function publish() {
+  if (!ready() || openPos()) return;
+  const b = history(), o = b.open; if (!o || !b.v.ok || blocker(o) || E.follow(o, raw[S.tf]).done) return;
+  const list = store.get('positions', []), id = posKey() + '|' + o.t;
+  if (list.some(p => p.key === posKey() && p.t >= o.t)) return; /* une position terminée ne réapparaît pas */
+  list.unshift({ ...o, id, key: posKey(), sym: S.symbol, tf: S.tf, strat: S.strat, pip, done: false,
+    stats: { n: b.v.m.n, win: b.v.m.winRate, ci: b.v.ci, exp: b.v.m.exp } });
+  if (store.set('positions', list.slice(0, 200))) alertOnce(id, name(S.symbol) + ' : position ' + (o.dir > 0 ? 'BUY' : 'SELL') + ' (' + S.tf + ')');
+}
 function updateSignals(fresh) {
-  const list = store.get('signals', []), x = ana[S.tf] && ana[S.tf].x; if (!x) return;
-  for (const s of list) {
-    if (s.sym !== S.symbol || s.done) continue; const d = closedOf(s.tf), after = d.filter(k => k.t > s.t);
-    let filled = s.status === 'Confirmé' || /TP/.test(s.status);
-    for (const k of after) {
-      const sl = s.dir > 0 ? k.l <= s.sl : k.h >= s.sl;
-      if (!filled) { if (sl) { s.status = 'Invalidé'; s.done = true; break; } continue; }
-      if (sl) { s.status = s.hit ? 'TP' + s.hit + ' puis SL' : 'SL atteint'; s.done = true; alertOnce(s.id + 'sl', name(s.sym) + ' : Stop Loss atteint'); break; }
-      for (const n of [1, 2, 3]) if ((s.hit || 0) < n && (s.dir > 0 ? k.h >= s['tp' + n] : k.l <= s['tp' + n])) { s.hit = n; s.status = 'TP' + n + ' atteint'; alertOnce(s.id + 'tp' + n, name(s.sym) + ' : TP' + n + ' atteint'); }
-      if (s.hit === 3) { s.done = true; break; }
-    }
-    if (!s.done && after.length > (filled ? 96 : 6)) { s.done = true; if (!s.hit) s.status = 'Expiré'; }
-  }
-  const g = current();
-  if (g.status !== 'none') {
-    const id = [S.symbol, S.tf, S.strat, g.t].join('|');
-    if (!list.some(s => s.id === id)) {
-      const status = g.status === 'confirmed' ? 'Confirmé' : 'En attente';
-      list.unshift({ id, sym: S.symbol, tf: S.tf, strat: S.strat, t: g.t, dir: g.dir, entry: g.entry, sl: g.sl, tp1: g.tp1, tp2: g.tp2, tp3: g.tp3, status, pip });
-      if (status === 'Confirmé') alertOnce(id, name(S.symbol) + ' : signal ' + (g.dir > 0 ? 'BUY' : 'SELL') + ' confirmé (' + S.tf + ')');
-    }
-  }
-  store.set('signals', list.slice(0, 200));
+  const x = ana[S.tf] && ana[S.tf].x; if (!x) return;
+  updatePositions(); publish();
   if (!fresh) return; /* pas d'alerte de marché au simple changement d'actif ou d'unité */
   const i = x.d.length - 1, key = S.symbol + S.tf + x.d[i].t, ev = x.st.events.find(e => e.i === i), sw = x.st.sweeps.find(e => e.i === i);
   if (ev) alertOnce(key + 'ev', name(S.symbol) + ' ' + S.tf + ' : cassure de structure ' + ev.type + (ev.dir > 0 ? ' haussière' : ' baissière'));
@@ -143,9 +161,9 @@ function updateSignals(fresh) {
   if (x.d[i].h - x.d[i].l > 2.5 * x.atr[i]) alertOnce(key + 'vol', name(S.symbol) + ' : forte volatilité');
   const prev = E.trend(x, i - 1).dir, cur = E.trend(x, i).dir; if (prev !== cur) alertOnce(key + 'tr', name(S.symbol) + ' ' + S.tf + ' : changement de tendance');
 }
+/* à chaque nouveau prix : clôturer une position dont le SL ou le TP vient d'être touché */
 function watchPrice() {
-  const s = store.get('signals', []).find(s => s.sym === S.symbol && !s.done && s.status === 'En attente'), x = ana[S.tf] && ana[S.tf].x;
-  if (s && x && Math.abs(price - s.entry) < 0.3 * x.atr[x.atr.length - 1]) alertOnce(s.id + 'near', name(s.sym) + ' : le prix approche de la zone d’entrée');
+  const p = openPos(); if (p && !loading && ((price - p.sl) * p.dir <= 0 || (price - p.tp) * p.dir >= 0 || (!p.hit1 && (price - p.tp1) * p.dir >= 0))) updatePositions();
 }
 function alertOnce(key, text) {
   const seen = store.get('alerts', []); if (seen.includes(key)) return; seen.push(key); store.set('alerts', seen.slice(-300)); toast(text);
@@ -153,30 +171,27 @@ function alertOnce(key, text) {
 }
 let tt; function toast(t) { const e = $('#toast'); e.textContent = t; e.style.display = 'block'; clearTimeout(tt); tt = setTimeout(() => e.style.display = 'none', 5000); }
 
-function runBacktest(strat = S.strat) {
+function runBacktest(strat = S.strat, strict = true) {
   const h = HIGHER[S.tf]; if (!ana[S.tf] || !h || !ana[h]) return null;
-  const trades = E.backtest(ana[S.tf].x, { x: ana[h].x, sec: TFS[h] }, TFS[S.tf], { strat, spread: spreadOf(S.symbol), slippage: spreadOf(S.symbol) / 3, rr: S.rr });
-  return { trades, m: E.metrics(trades) };
+  const trades = E.backtest(ana[S.tf].x, { x: ana[h].x, sec: TFS[h] }, TFS[S.tf], { ...costs(), strat, strict });
+  return { trades, m: E.metrics(trades), v: E.validate(trades) };
 }
-function confidence() {
-  const key = [S.symbol, S.tf, S.strat, S.rr, ana[S.tf]?.x.d.length, ana[S.tf]?.x.d.at(-1).t].join();
-  if (!bt || bt.key !== key) { const r = runBacktest(); if (!r) return { text: 'Non calculable' }; bt = { key, ...r }; }
-  const m = bt.m; if (m.n < 30) return { m, text: 'Aucune estimation : ' + m.n + ' cas seulement (30 minimum)' };
-  const [a, b] = E.wilson(m.tp1, m.n);
-  return { m, text: 'TP1 touché avant le SL : ' + Math.round(m.tp1 * 100) + ' % (IC 95 % : ' + Math.round(a * 100) + '–' + Math.round(b * 100) + ' %, ' + m.n + ' cas). Espérance à ' + S.rr + 'R, coûts inclus : ' + m.exp.toFixed(2) + ' R' };
-}
+const pct = v => Math.round(v * 100) + ' %';
+const statText = st => 'sur ' + st.n + ' trades passés, ' + pct(st.win) + ' ont fini en gain (fourchette probable ' + pct(st.ci[0]) + '–' + pct(st.ci[1]) + '). Gain moyen par trade : ' + st.exp.toFixed(2) + ' R, coûts inclus.';
 const convOf = () => S.symbol.endsWith('JPY') ? (usdjpy ? 1 / usdjpy : NaN) : 1;
-const size = g => E.position({ balance: +S.balance, riskPct: +S.riskPct, entry: g.entry, sl: g.sl, tp: g.tp2, contract: contractOf(S.symbol), conv: convOf(), minLot: minLotOf(S.symbol), leverage: +S.leverage });
+const size = g => E.position({ balance: +S.balance, riskPct: +S.riskPct, entry: g.entry, sl: g.sl, tp: g.tp, contract: contractOf(S.symbol), conv: convOf(), minLot: minLotOf(S.symbol), leverage: +S.leverage });
 
+const posRows = p => [['Entrée (coûts estimés inclus)', fmt(p.entry)], ['Stop Loss', fmt(p.sl)], ['Repère 1R', fmt(p.tp1)], ['Objectif TP (' + p.rr + 'R)', fmt(p.tp)]];
 function signalCard() {
   const g = current();
-  if (g.status === 'none') return `<div class="card warn"><h2>Signal ${S.tf} · ${E.STRATEGIES[S.strat]}</h2><div class="big ac">NO TRADE</div><p>${esc(g.reason)}</p></div>`;
-  const c = confidence(), p = size(g), buy = g.dir > 0, med = bt && bt.trades.length ? [...bt.trades].map(t => t.bars).sort((a, b) => a - b)[bt.trades.length >> 1] : null;
-  const rows = [['Actif', name(S.symbol)], ['Prix actuel', fmt(price)], [g.status === 'confirmed' ? 'Entrée' : 'Entrée (ordre à surveiller)', fmt(g.entry)], ['Stop Loss', fmt(g.sl)], ['TP1 (1R)', fmt(g.tp1)], ['TP2 (2R)', fmt(g.tp2)], ['TP3 (3R)', fmt(g.tp3)], ['Risque / rendement', '1:1 · 1:2 · 1:3'], ['Confirmation', S.tf + ' + ' + HIGHER[S.tf]], ['Durée typique passée', med ? '≈ ' + dur(med * TFS[S.tf]) : '—'], ['Bougie analysée', when(g.t)]];
-  const risk = !p ? '' : p.ok ? `<p>Lot maximal : <b>${p.lot}</b> · perte au SL ${money(p.loss)} · gain à TP2 ${money(p.gain)}</p>` : `<p class="dn"><b>Ne pas prendre ce trade avec ${esc(S.balance)} $.</b> Le lot minimum ${minLotOf(S.symbol)} risque ${money(p.loss)} (${p.lossPct.toFixed(0)} % du compte). Solde nécessaire à ${esc(S.riskPct)} % : ${money(p.minBalance)}.</p>`;
-  return `<div class="card ${p && p.ok ? (buy ? 'good' : 'bad') : 'warn'}"><h2>${g.status === 'confirmed' ? 'Signal confirmé' : 'Signal en attente de confirmation'}</h2><div class="big ${cls(g.dir)}">${buy ? 'BUY ▲' : 'SELL ▼'}</div>
-  ${g.waitFor ? `<p class="ac">Attendre ${g.waitFor}.</p>` : ''}${rows.map(r => `<div class="row"><span>${r[0]}</span><span>${r[1]}</span></div>`).join('')}${risk}
-  <p class="sm"><b>Statistique :</b> ${c.text}</p><p class="sm"><b>Raisons :</b> ${g.why.map(esc).join(' · ')}</p><p class="sm"><b>Annulation :</b> ${g.cancel}</p><p class="sm mu">Prix du flux Deriv : vérifiez le prix et le spread dans MT5 avant toute entrée.</p></div>`;
+  if (g.status === 'none') return `<div class="card warn"><h2>Position ${S.tf} · ${E.STRATEGIES[S.strat]}</h2><div class="big ac">NO TRADE</div><p>${esc(g.reason)}</p></div>`;
+  const p = g.pos, q = size(p), buy = p.dir > 0;
+  const rows = [['Actif', name(S.symbol)], ['Prix actuel', fmt(price)], ...posRows(p), ['Signal donné à la clôture de', when(p.t)]];
+  const risk = !q ? '' : q.ok ? `<p>Lot maximal : <b>${q.lot}</b> · perte au SL ${money(q.loss)} · gain au TP ${money(q.gain)}</p>` : `<p class="dn"><b>Ne pas prendre ce trade avec ${esc(S.balance)} $.</b> Le lot minimum ${minLotOf(S.symbol)} risque ${money(q.loss)} (${q.lossPct.toFixed(0)} % du compte). Solde nécessaire à ${esc(S.riskPct)} % : ${money(q.minBalance)}.</p>`;
+  const late = price !== null && (price - p.entry) * p.dir > 0.5 * p.risk ? '<p class="ac">Le prix est déjà parti : ne pas entrer maintenant.</p>' : '';
+  return `<div class="card ${q && q.ok ? (buy ? 'good' : 'bad') : 'warn'}"><h2>Position figée ${p.tf}</h2><div class="big ${cls(p.dir)}">${buy ? 'BUY ▲' : 'SELL ▼'}</div>
+  ${late}${rows.map(r => `<div class="row"><span>${r[0]}</span><span>${r[1]}</span></div>`).join('')}${risk}
+  <p class="sm"><b>Résultats passés :</b> ${statText(p.stats)}</p><p class="sm"><b>Raisons :</b> ${p.why.map(esc).join(' · ')}</p><p class="sm"><b>Les niveaux ne changent plus.</b> La position se ferme au SL, au TP ou après 96 bougies.</p><p class="sm ac">Elle peut perdre : aucune position n’est garantie.</p><p class="sm mu">Prix du flux Deriv : vérifiez le prix et le spread dans MT5 avant toute entrée.</p></div>`;
 }
 const dur = s => s < 3600 ? Math.round(s / 60) + ' min' : s < 86400 ? (s / 3600).toFixed(1) + ' h' : (s / 86400).toFixed(1) + ' j';
 
@@ -225,11 +240,11 @@ const VIEWS = {
     return card('Scénario haussier', sc(1), 'good') + card('Scénario baissier', sc(-1), 'bad') + card('Scénario neutre : ne rien faire', `<p>Tant que le prix reste entre ${fmt(st.L)} et ${fmt(st.H)} sans clôture hors de cette zone, ou si l’ADX est sous 18 (actuel : ${x.adx.at(-1)?.toFixed(0)}), ou autour d’une annonce majeure.</p>`, 'warn')
       + card('Fréquences observées dans le passé', f.n < 30 ? `<p>Échantillon insuffisant (${f.n} cas).</p>` : rowsHtml([['+1 ATR touché en premier', pc(f.up)], ['−1 ATR touché en premier', pc(f.down)], ['Ni l’un ni l’autre / ambigu', pc(f.none)]]) + `<p class="sm mu">Méthode : ${f.n} moments passés non chevauchants où la tendance ${S.tf} était la même qu’aujourd’hui ; horizon 20 bougies (${dur(20 * TFS[S.tf])}). Ce sont des fréquences sur l’historique chargé, pas une certitude ni une garantie pour la suite.</p>`);
   },
-  signals() { const list = store.get('signals', []); return signalCard() + card('Historique', list.length ? `<table><tr><th>Actif / heure</th><th>Sens</th><th>Entrée</th><th>Statut</th></tr>${list.slice(0, 50).map(s => `<tr><td>${name(s.sym)} ${s.tf}<br><span class="mu sm">${when(s.t)}</span></td><td class="${cls(s.dir)}">${s.dir > 0 ? 'BUY' : 'SELL'}</td><td>${fmt(s.entry, s.pip)}</td><td>${s.status}</td></tr>`).join('')}</table><p class="sm mu">Statuts mis à jour seulement pour l’actif affiché, application ouverte.</p>` : '<p class="mu">Aucun signal enregistré.</p>'); },
-  risk() { const g = current(), h = g.status !== 'none' ? g : null;
+  signals() { const list = store.get('positions', []); return signalCard() + card('Historique des positions', list.length ? `<table><tr><th>Actif / heure</th><th>Sens</th><th>Entrée</th><th>Statut</th></tr>${list.slice(0, 50).map(s => `<tr><td>${name(s.sym)} ${s.tf}<br><span class="mu sm">${when(s.t)}</span></td><td class="${cls(s.dir)}">${s.dir > 0 ? 'BUY' : 'SELL'}</td><td>${fmt(s.entry, s.pip)}</td><td>${s.done ? s.result : 'En cours'}</td></tr>`).join('')}</table><p class="sm mu">Statuts mis à jour quand l’actif est affiché dans l’application.</p>` : '<p class="mu">Aucune position enregistrée.</p>'); },
+  risk() { const g = current(), h = g.status === 'open' ? g.pos : null;
     return card('Calculateur de position · ' + name(S.symbol), `<div class="chips">${[5, 10, 15, 20, 50, 100].map(v => `<button data-bal="${v}" class="${+S.balance === v ? 'on' : ''}">${v} $</button>`).join('')}</div>
     <div class="grid">${[['balance', 'Solde ($)', S.balance], ['riskPct', 'Risque par trade (%)', S.riskPct], ['leverage', 'Levier (1:x)', S.leverage]].map(f => `<div><label>${f[1]}</label><input inputmode="decimal" data-set="${f[0]}" value="${esc(f[2])}"></div>`).join('')}
-    <div><label>Entrée</label><input inputmode="decimal" id="rE" value="${fmt(h ? h.entry : price).replace('—', '')}"></div><div><label>Stop Loss</label><input inputmode="decimal" id="rS" value="${h ? fmt(h.sl) : ''}"></div><div><label>Take Profit</label><input inputmode="decimal" id="rT" value="${h ? fmt(h.tp2) : ''}"></div></div><div id="rOut"></div>`); },
+    <div><label>Entrée</label><input inputmode="decimal" id="rE" value="${fmt(h ? h.entry : price).replace('—', '')}"></div><div><label>Stop Loss</label><input inputmode="decimal" id="rS" value="${h ? fmt(h.sl) : ''}"></div><div><label>Take Profit</label><input inputmode="decimal" id="rT" value="${h ? fmt(h.tp) : ''}"></div></div><div id="rOut"></div>`); },
   calendar() { return card('Bloquer les signaux autour d’une annonce', `<p class="sm">Recopiez l’heure de la prochaine annonce importante (l’application ne peut pas lire le calendrier intégré). Aucun signal 30 min avant et après.</p><input type="datetime-local" data-set="newsAt" value="${esc(S.newsAt)}">`) + '<div class="tv" id="tv"></div>' + card('Effet habituel sur l’or (tendance, pas une règle)', rowsHtml([['CPI, PPI, PCE plus forts que prévu', 'Dollar et taux montent : pression baissière'], ['NFP fort, chômage en baisse', 'Pression baissière'], ['PIB plus faible que prévu', 'Plutôt favorable à l’or'], ['Fed restrictive (FOMC, discours)', 'Pression baissière'], ['Baisse des taux attendue', 'Plutôt haussier'], ['Rendements US et DXY en hausse', 'Pression baissière'], ['Tensions géopolitiques', 'Souvent haussier (valeur refuge)']])) + '<p class="sm"><a class="ac" href="https://www.federalreserve.gov/newsevents.htm" target="_blank" rel="noopener">Communiqués officiels de la Fed</a></p>'; },
   news() { return '<p class="sm mu">Fil fourni par TradingView (source et heure sur chaque titre).</p><div class="tv" id="tv"></div>'; },
   sessions() { const s = sessions(), ov = s[2].active && s[3].active; return card('Sessions (heure de votre téléphone)', `<table><tr><th>Place</th><th>Heure sur place</th><th>Ouvre</th><th>Ferme</th></tr>${s.map(v => `<tr><td>${v.active ? '<span class="up">●</span>' : '<span class="mu">○</span>'} ${v.n}</td><td>${v.local}</td><td>${hm(v.open)}</td><td>${hm(v.close)}</td></tr>`).join('')}</table><p class="sm">Londres + New York : ${hm(s[3].open)} – ${hm(s[2].close)} ${ov ? '<b class="ac">(en cours, volatilité souvent élevée)</b>' : ''}</p><p class="sm mu">Changements d’heure pris en compte. Jours fériés non pris en compte.</p>`); },
@@ -237,17 +252,17 @@ const VIEWS = {
     const n = ana[S.tf]?.x.d.length || 0, rows = Object.entries(E.STRATEGIES).map(([k, v]) => { const r = runBacktest(k); return r ? [v, r] : null; }).filter(Boolean);
     const m = (l, f) => `<tr><td>${l}</td>${rows.map(r => `<td>${f(r[1].m)}</td>`).join('')}</tr>`;
     const group = (label, key) => { const g = {}; (rows.find(r => r[0] === E.STRATEGIES[S.strat])?.[1].trades || []).forEach(t => (g[key(t)] = g[key(t)] || []).push(t)); return card(label, `<table><tr><th></th><th>Trades</th><th>Gagnants</th><th>Espérance</th></tr>${Object.entries(g).map(([k, v]) => { const x = E.metrics(v); return `<tr><td>${k}</td><td>${x.n}</td><td>${Math.round(x.winRate * 100)} %</td><td class="${cls(x.exp)}">${x.exp.toFixed(2)} R</td></tr>`; }).join('')}</table>`); };
-    return card(`Backtest ${name(S.symbol)} ${S.tf}`, `<p class="sm mu">${n} bougies réelles${n ? ' du ' + when(ana[S.tf].x.d[0].t) + ' au ' + when(ana[S.tf].x.d.at(-1).t) : ''}. Coûts : spread ${spreadOf(S.symbol)} + glissement. Sortie à ${S.rr}R, au SL ou après 96 bougies.</p><button class="btn" id="more">Charger plus d’historique</button>
+    return card(`Backtest ${name(S.symbol)} ${S.tf}`, `<p class="sm mu">${n} bougies réelles${n ? ' du ' + when(ana[S.tf].x.d[0].t) + ' au ' + when(ana[S.tf].x.d.at(-1).t) : ''}. Coûts : spread ${spreadOf(S.symbol)} + glissement. Sortie à ${S.rr}R, au SL ou après 96 bougies. Filtre strict appliqué.</p><button class="btn" id="more">Charger plus d’historique</button>
     <table><tr><th></th>${rows.map(r => `<th>${r[0]}</th>`).join('')}</tr>${m('Trades', x => x.n)}${m('Réussite', x => Math.round(x.winRate * 100) + ' %')}${m('Profit factor', x => isFinite(x.pf) ? x.pf.toFixed(2) : '∞')}${m('Drawdown max', x => x.dd.toFixed(1) + ' R')}${m('Gain moyen', x => x.avgWin.toFixed(2) + ' R')}${m('Perte moyenne', x => x.avgLoss.toFixed(2) + ' R')}${m('Espérance', x => `<span class="${cls(x.exp)}">${x.exp.toFixed(2)} R</span>`)}${m('Total', x => x.total.toFixed(1) + ' R')}</table>
-    <p class="sm">Une espérance négative ou proche de zéro signifie : ne pas trader cette stratégie avec de l’argent réel. Moins de 100 trades ne prouve rien.</p>`) + group('Par session', t => t.session) + group('Par sens', t => t.dir > 0 ? 'Achats' : 'Ventes') + group('Par mois', t => new Date(t.t * 1000).toISOString().slice(0, 7));
+    ${rows.map(r => `<p class="sm ${r[1].v.ok ? 'up' : 'dn'}">${r[0]} : ${r[1].v.ok ? 'validée' : 'non validée, ' + r[1].v.reason}</p>`).join('')}<p class="sm">Une stratégie validée sur le passé peut perdre ensuite. En essayer beaucoup augmente les bons résultats dus au hasard. Moins de 100 trades ne prouve rien.</p>`) + card('Effet du filtre strict', `<table><tr><th></th><th>Sans filtre</th><th>Avec filtre</th></tr>${Object.entries(E.STRATEGIES).map(([k, v]) => { const a = runBacktest(k, false), b = runBacktest(k); return a ? `<tr><td>${v}</td><td>${a.m.n} tr. · ${a.m.exp.toFixed(2)} R</td><td>${b.m.n} tr. · ${b.m.exp.toFixed(2)} R</td></tr>` : ''; }).join('')}</table><p class="sm mu">Nombre de trades et gain moyen par trade.</p>`) + group('Par session', t => t.session) + group('Par sens', t => t.dir > 0 ? 'Achats' : 'Ventes') + group('Par mois', t => new Date(t.t * 1000).toISOString().slice(0, 7));
   },
   journal() {
     const j = store.get('journal', []), since = d => j.filter(t => Date.now() - new Date(t.date) < d * 864e5 && t.pnl !== ''), sum = a => a.reduce((s, t) => s + (+t.pnl || 0), 0);
     const err = {}; j.forEach(t => (t.errors || []).forEach(e => { err[e] = err[e] || { n: 0, p: 0 }; err[e].n++; err[e].p += +t.pnl || 0; }));
     const yes = j.filter(t => t.plan === 'oui'), no = j.filter(t => t.plan === 'non');
-    const g = current(), pre = g.status !== 'none' ? g : null;
+    const g = current(), pre = g.status === 'open' ? g.pos : null;
     return card('Bilan', rowsHtml([['Aujourd’hui', money(day().pnl)], ['7 jours', money(sum(since(7))) + ' · ' + since(7).length + ' trades'], ['30 jours', money(sum(since(30))) + ' · ' + since(30).length + ' trades'], ['Plan respecté', yes.length + ' trades · ' + money(sum(yes))], ['Plan non respecté', no.length + ' trades · ' + money(sum(no))]]) + Object.entries(err).sort((a, b) => a[1].p - b[1].p).map(([k, v]) => `<p class="sm dn">Erreur « ${esc(k)} » : ${v.n} fois, résultat ${money(v.p)}</p>`).join(''))
-    + card('Nouveau trade', `<form id="jf"><div class="grid">${[['asset', 'Actif', name(S.symbol)], ['dir', 'Sens (BUY/SELL)', pre ? (pre.dir > 0 ? 'BUY' : 'SELL') : ''], ['entry', 'Entrée', pre ? fmt(pre.entry) : ''], ['sl', 'SL', pre ? fmt(pre.sl) : ''], ['tp', 'TP', pre ? fmt(pre.tp2) : ''], ['lot', 'Lot', '0.01'], ['pnl', 'Gain/perte ($, vide si ouvert)', ''], ['risk', 'Risque au SL ($)', '']].map(f => `<div><label>${f[1]}</label><input name="${f[0]}" value="${f[2]}"></div>`).join('')}</div>
+    + card('Nouveau trade', `<form id="jf"><div class="grid">${[['asset', 'Actif', name(S.symbol)], ['dir', 'Sens (BUY/SELL)', pre ? (pre.dir > 0 ? 'BUY' : 'SELL') : ''], ['entry', 'Entrée', pre ? fmt(pre.entry) : ''], ['sl', 'SL', pre ? fmt(pre.sl) : ''], ['tp', 'TP', pre ? fmt(pre.tp) : ''], ['lot', 'Lot', '0.01'], ['pnl', 'Gain/perte ($, vide si ouvert)', ''], ['risk', 'Risque au SL ($)', '']].map(f => `<div><label>${f[1]}</label><input name="${f[0]}" value="${f[2]}"></div>`).join('')}</div>
     <label>Motif d’entrée</label><textarea name="why" rows="2"></textarea><label>Plan respecté ?</label><select name="plan"><option value="oui">Oui</option><option value="non">Non</option></select>
     <label>Erreurs</label>${['Sans stop loss', 'Stop déplacé', 'Lot trop gros', 'Entrée par peur de rater', 'Revanche après une perte', 'Contre la tendance', 'Pendant une annonce', 'Sortie trop tôt'].map(e => `<label><input type="checkbox" name="errors" value="${e}" style="width:auto;min-height:0"> ${e}</label>`).join('')}
     <label>Leçon à retenir</label><textarea name="lesson" rows="2"></textarea><label>Capture du graphique</label><input type="file" name="shot" accept="image/*"><p></p><button class="btn go">Enregistrer</button></form>`)
@@ -291,14 +306,14 @@ function under() {
   const box = $('#under'); if (!box) return;
   if (!HIGHER[chartTf]) { box.innerHTML = card('W1', 'Lecture de la tendance seulement : pas de signal sur cette unité.'); return; }
   const g = current();
-  const html = loading ? card(name(S.symbol), 'Actualisation des données…') : g.status === 'none' ? card('Signal ' + S.tf, `<b class="ac">NO TRADE</b> · ${esc(g.reason)}`, 'warn')
-    : card(g.status === 'confirmed' ? 'Signal confirmé ' + S.tf : 'En attente de confirmation ' + S.tf, `<div class="big ${cls(g.dir)}">${g.dir > 0 ? 'BUY ▲' : 'SELL ▼'}</div>${rowsHtml([['Entrée', fmt(g.entry)], ['Stop Loss', fmt(g.sl)], ['TP1 / TP2 / TP3', [g.tp1, g.tp2, g.tp3].map(v => fmt(v)).join(' / ')]])}<p><button class="btn" data-go="signals">Détails, risque et statistiques</button></p>`, g.dir > 0 ? 'good' : 'bad');
+  const html = loading ? card(name(S.symbol), 'Actualisation des données…') : g.status === 'none' ? card('Position ' + S.tf, `<b class="ac">NO TRADE</b> · ${esc(g.reason)}`, 'warn')
+    : card('Position figée ' + S.tf, `<div class="big ${cls(g.pos.dir)}">${g.pos.dir > 0 ? 'BUY ▲' : 'SELL ▼'}</div>${rowsHtml(posRows(g.pos))}<p class="sm mu">${pct(g.pos.stats.win)} de gains sur ${g.pos.stats.n} trades passés. Aucune garantie.</p><p><button class="btn" data-go="signals">Détails et risque</button></p>`, g.pos.dir > 0 ? 'good' : 'bad');
   if (box.shown !== html) box.innerHTML = box.shown = html;
 }
 /* signaux passés : calculés sans regard vers le futur, une fois par analyse */
 function marks(a) {
   const h = HIGHER[chartTf]; if (!h || !ana[h]) return [];
-  if (a.marksKey !== S.strat) { a.marksKey = S.strat; a.marks = E.backtest(a.x, { x: ana[h].x, sec: TFS[h] }, TFS[chartTf], { strat: S.strat, spread: spreadOf(S.symbol), rr: S.rr }); }
+  const key = [S.strat, S.rr].join(); if (a.marksKey !== key) { a.marksKey = key; a.marks = E.backtest(a.x, { x: ana[h].x, sec: TFS[h] }, TFS[chartTf], costs()); }
   return a.marks;
 }
 function setupChart() {
@@ -315,9 +330,9 @@ function draw() {
   const cv = $('#cv'); if (!cv) return; const all = raw[chartTf], r = devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight; cv.width = W * r; cv.height = H * r;
   const g = cv.getContext('2d'); g.scale(r, r); g.font = '10px system-ui';
   if (!all || all.length < 30) { g.fillStyle = '#8b98a9'; g.fillText(loading ? 'Chargement ' + name(S.symbol) + '…' : 'Aucune donnée ' + name(S.symbol) + ' ' + chartTf + ' (voir Plus › Vérification)', 20, 30); return; }
-  const a = ana[chartTf], sg = layers.sig && !offset && !loading && chartTf === S.tf ? current() : null, live = sg && sg.status !== 'none' ? sg : null; offset = Math.min(offset, all.length - 20);
+  const a = ana[chartTf], sg = layers.sig && !offset && !loading && chartTf === S.tf ? current() : null, live = sg && sg.status === 'open' ? sg.pos : null; offset = Math.min(offset, all.length - 20);
   const n = Math.round(zoom), end = all.length - offset, start = Math.max(0, end - n), v = all.slice(start, end), pw = W - 58, ph = H - 18, bw = pw / (n + (live ? n * 0.18 : 4));
-  let lo = Math.min(...v.map(k => k.l)), hi = Math.max(...v.map(k => k.h)); if (live) { lo = Math.min(lo, live.sl, live.tp3); hi = Math.max(hi, live.sl, live.tp3); }
+  let lo = Math.min(...v.map(k => k.l)), hi = Math.max(...v.map(k => k.h)); if (live) { lo = Math.min(lo, live.sl, live.tp); hi = Math.max(hi, live.sl, live.tp); }
   const pad = (hi - lo) * 0.08 || 1; lo -= pad; hi += pad;
   const X = i => (i - start + 0.5) * bw, Y = p => (hi - p) / (hi - lo) * ph;
   const line = (x1, y1, x2, y2, c, dash = []) => { g.strokeStyle = c; g.setLineDash(dash); g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke(); g.setLineDash([]); };
@@ -349,8 +364,8 @@ function draw() {
       text(up ? 'BUY' : 'SELL', cx - 10, y + (up ? 12 : -5), c); }
   }
   if (live) { const x0 = X(Math.max(start, all.findIndex(k => k.t === live.t))), box = (p, q, c) => { g.fillStyle = c; g.fillRect(x0, Math.min(Y(p), Y(q)), pw - x0, Math.abs(Y(p) - Y(q))); };
-    const band = 0.15 * live.atr; box(live.entry, live.sl, 'rgba(246,70,93,.20)'); box(live.entry, live.tp3, 'rgba(46,189,133,.14)'); box(live.entry - band, live.entry + band, 'rgba(212,169,73,.40)');
-    hline(live.entry, '#d4a949', (live.dir > 0 ? 'BUY ' : 'SELL ') + fmt(live.entry), x0, []); hline(live.sl, '#f6465d', 'SL ' + fmt(live.sl), x0, []); [1, 2, 3].forEach(i => hline(live['tp' + i], '#2ebd85', 'TP' + i + ' ' + fmt(live['tp' + i]), x0, [])); }
+    const band = 0.15 * live.atr; box(live.entry, live.sl, 'rgba(246,70,93,.20)'); box(live.entry, live.tp, 'rgba(46,189,133,.14)'); box(live.entry - band, live.entry + band, 'rgba(212,169,73,.40)');
+    hline(live.entry, '#d4a949', (live.dir > 0 ? 'BUY ' : 'SELL ') + fmt(live.entry), x0, []); hline(live.sl, '#f6465d', 'SL ' + fmt(live.sl), x0, []); hline(live.tp1, '#2ebd85', '1R ' + fmt(live.tp1), x0); hline(live.tp, '#2ebd85', 'TP ' + fmt(live.tp), x0, []); }
   g.restore();
   if (price !== null && !offset) { g.fillStyle = '#d4a949'; g.fillRect(pw, Y(price) - 7, 58, 14); text(fmt(price), pw + 4, Y(price) + 3, '#111'); }
   for (let j = 0; j < v.length; j += Math.ceil(n / 4)) text(when(v[j].t), X(start + j), H - 5, '#8b98a9');
@@ -388,14 +403,14 @@ document.addEventListener('click', async e => {
   else if (b.id === 'more') { const tf = S.tf, sym = S.symbol; b.textContent = 'Chargement…'; try { for (let k = 0; k < 3; k++) { const d0 = raw[tf]; const older = await candles(sym, TFS[tf], 5000, d0[0].t - 1); if (sym !== S.symbol || tf !== S.tf) return; const add = older.filter(c => c.t < raw[tf][0].t); if (!add.length) { toast('Plus d’historique disponible.'); break; } raw[tf] = add.concat(raw[tf]); }
       const h = HIGHER[tf]; if (h !== 'W1') { const older = await candles(sym, TFS[h], 5000); if (older.length > raw[h].length) raw[h] = older; } } catch (err) { toast(err.message); } analyse(); render(); }
   else if (b.id === 'notif') { if (!('Notification' in window)) return toast('Notifications indisponibles : installez l’application sur l’écran d’accueil.'); toast('Notifications : ' + await Notification.requestPermission()); }
-  else if (b.id === 'exp') { const data = JSON.stringify({ settings: S, journal: store.get('journal', []), signals: store.get('signals', []) }), a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([data], { type: 'application/json' })); a.download = 'trading-sauvegarde.json'; a.click(); }
+  else if (b.id === 'exp') { const data = JSON.stringify({ settings: S, journal: store.get('journal', []), positions: store.get('positions', []) }), a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([data], { type: 'application/json' })); a.download = 'trading-sauvegarde.json'; a.click(); }
 });
 document.addEventListener('change', async e => {
   const t = e.target;
   if (t.id === 'sym') selectAsset(t.value);
   else if (t.id === 'tf') setTf(t.value);
   else if (t.id === 'add' && t.value) { S.watch.push(t.value); save(); fillSelects(); render(); }
-  else if (t.id === 'imp' && t.files[0]) { try { const d = JSON.parse(await t.files[0].text()); if (!d.settings || !Array.isArray(d.journal)) throw 0; store.set('settings', d.settings); store.set('journal', d.journal); store.set('signals', d.signals || []); location.reload(); } catch { toast('Fichier de sauvegarde invalide.'); } }
+  else if (t.id === 'imp' && t.files[0]) { try { const d = JSON.parse(await t.files[0].text()); if (!d.settings || !Array.isArray(d.journal)) throw 0; store.set('settings', d.settings); store.set('journal', d.journal); store.set('positions', d.positions || []); location.reload(); } catch { toast('Fichier de sauvegarde invalide.'); } }
   else if (t.dataset.set) { const k = t.dataset.set;
     if (k === 'strat' || k === 'newsAt') S[k] = t.value; else { const n = parseFloat(t.value.replace(',', '.')); if (!(n > 0)) return toast('Valeur invalide.'); if (['contract', 'minLot', 'spread'].includes(k)) S[k][S.symbol] = n; else S[k] = n; }
     save(); if (view === 'risk') calcRisk(); }

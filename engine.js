@@ -174,12 +174,25 @@ function metrics(tr) {
 function wilson(p, n) { if (!n) return [0, 1]; const z = 1.96, q = 1 + z * z / n, m = p + z * z / (2 * n), e = z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)); return [Math.max(0, (m - e) / q), Math.min(1, (m + e) / q)]; }
 function session(t) { const h = new Date(t * 1000).getUTCHours(); return h < 7 ? 'Asie (00-07 UTC)' : h < 13 ? 'Londres (07-13 UTC)' : h < 17 ? 'Londres + New York (13-17 UTC)' : h < 21 ? 'New York (17-21 UTC)' : 'Fin de journée (21-24 UTC)'; }
 
-/* Backtest : entrée à l'ouverture suivante, coûts inclus, SL prioritaire si SL et TP dans la même bougie. */
-function backtest(x, h, tfSec, o = {}) {
+/* Filtre sélectif (v2.2) : conditions supplémentaires ; renvoie la liste des conditions non remplies. */
+function filter(x, i, g) {
+  const out = [];
+  if (!(x.adx[i] >= 20)) out.push('marché sans élan (ADX sous 20)');
+  const own = trend(x, i); if (own.ok && own.dir === -g.dir) out.push('unité d’entrée contraire à la tendance supérieure');
+  if (x.e200[i] !== null && (x.c[i] - x.e200[i]) * g.dir <= 0) out.push('prix du mauvais côté de l’EMA200');
+  return out;
+}
+
+/* Simulation : entrée à l'ouverture suivante, coûts inclus, SL prioritaire si SL et TP dans la même bougie.
+   Niveaux figés à l'entrée, une seule position à la fois. "open" = position encore en cours. */
+function simulate(x, h, tfSec, o = {}) {
   const strat = o.strat || 'repli', spread = o.spread || 0, slip = o.slippage || 0, rr = o.rr || 2, maxBars = o.maxBars || 96, trades = [];
-  for (let i = 200; i < x.d.length - 1; i++) {
+  let open = null;
+  for (let i = 200; i < x.d.length; i++) {
     const g = evaluate(x, i, h, tfSec, strat); if (g.status !== 'confirmed') continue;
-    const s = g.dir, entry = x.d[i + 1].o + s * (spread + slip), risk = (entry - g.sl) * s;
+    if (o.strict && filter(x, i, g).length) continue;
+    const next = i + 1 < x.d.length ? x.d[i + 1].o : o.nextOpen; if (next === undefined) break;
+    const s = g.dir, entry = next + s * (spread + slip), risk = (entry - g.sl) * s;
     if (risk <= 0) continue;
     const tp = entry + s * rr * risk, one = entry + s * risk; let r = null, hit1 = false, j = i + 1;
     for (; j < x.d.length; j++) { const k = x.d[j];
@@ -187,10 +200,32 @@ function backtest(x, h, tfSec, o = {}) {
       if (s > 0 ? k.h >= one : k.l <= one) hit1 = true;
       if (s > 0 ? k.h >= tp : k.l <= tp) { r = rr; break; }
       if (j - i >= maxBars) { r = (k.c - entry) * s / risk; break; } }
-    if (r === null) break; /* trade encore ouvert : exclu */
+    if (r === null) { open = { t: x.d[i].t, dir: s, entry, sl: g.sl, tp1: one, tp, rr, risk, atr: g.atr, why: g.why }; break; } /* encore ouverte : hors statistiques */
     trades.push({ t: x.d[i].t, dir: s, r, hit1, bars: j - i, session: session(x.d[i].t) }); i = j;
   }
-  return trades;
+  return { trades, open };
+}
+const backtest = (x, h, tfSec, o) => simulate(x, h, tfSec, o).trades;
+
+/* Validation : au moins 30 trades ET espérance positive sur la première comme sur la seconde moitié. */
+function validate(tr) {
+  const n = tr.length, half = Math.floor(n / 2), m = metrics(tr), old = metrics(tr.slice(0, half)), recent = metrics(tr.slice(half));
+  const ok = n >= 30 && old.exp > 0 && recent.exp > 0;
+  const reason = n < 30 ? 'seulement ' + n + ' trades passés (30 minimum)' : ok ? '' : 'pas rentable de façon régulière (espérance ' + old.exp.toFixed(2) + ' R puis ' + recent.exp.toFixed(2) + ' R)';
+  return { ok, reason, m, ci: wilson(m.winRate, n) };
+}
+
+/* Suivi d'une position figée à partir des bougies postérieures au signal. */
+function follow(p, d, maxBars = 96) {
+  let hit1 = false, n = 0;
+  for (const k of d) {
+    if (k.t <= p.t) continue; n++;
+    if (p.dir > 0 ? k.l <= p.sl : k.h >= p.sl) return { done: true, result: 'SL', r: -1, hit1 };
+    if (p.dir > 0 ? k.h >= p.tp1 : k.l <= p.tp1) hit1 = true;
+    if (p.dir > 0 ? k.h >= p.tp : k.l <= p.tp) return { done: true, result: 'TP', r: p.rr, hit1 };
+    if (n >= maxBars) return { done: true, result: 'Expirée', r: (k.c - p.entry) * p.dir / p.risk, hit1 };
+  }
+  return { done: false, hit1 };
 }
 
 /* Fréquence historique : quand la tendance était "dir", le prix a-t-il atteint +1 ATR avant -1 ATR en H bougies ? */
@@ -217,6 +252,6 @@ function position(p) {
 function aggregateWeek(d) { const out = []; for (const k of d) { const w = Math.floor((k.t / 86400 + 3) / 7) * 7 * 86400 - 3 * 86400, l = out[out.length - 1];
   if (l && l.t === w) { l.h = Math.max(l.h, k.h); l.l = Math.min(l.l, k.l); l.c = k.c; } else out.push({ t: w, o: k.o, h: k.h, l: k.l, c: k.c }); } return out; }
 
-const api = { ema, rsi, atr, adx, macd, bollinger, pivots, structure, fvgs, levels, equals, pattern, prepare, trend, sentiment, lastClosed, evaluate, backtest, metrics, wilson, session, frequency, position, aggregateWeek, STRATEGIES };
+const api = { ema, rsi, atr, adx, macd, bollinger, pivots, structure, fvgs, levels, equals, pattern, prepare, trend, sentiment, lastClosed, evaluate, filter, simulate, backtest, validate, follow, metrics, wilson, session, frequency, position, aggregateWeek, STRATEGIES };
 if (typeof module !== 'undefined') module.exports = api; else root.Engine = api;
 })(this);

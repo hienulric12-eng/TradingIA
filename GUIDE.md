@@ -31,3 +31,10 @@
 
 ## Lire les statistiques
 Le backtest porte sur l'historique chargé, avec un spread estimé. Il ne garantit rien. Testez au moins 100 trades, puis suivez les signaux sur compte démo pendant plusieurs semaines avant tout argent réel.
+
+## Version 2.2
+- Position figée : entrée, SL et objectif ne changent plus jusqu'au SL, au TP ou à l'expiration (96 bougies).
+- Filtre strict : ADX d'au moins 20, unité d'entrée non contraire, prix du bon côté de l'EMA200.
+- Publication seulement si la stratégie a au moins 30 trades passés et un gain moyen positif sur les deux moitiés de l'historique chargé. NO TRADE sera fréquent.
+- Aucun taux de réussite n'est garanti. Le taux affiché est mesuré sur le passé.
+- Testez d'abord plusieurs semaines sur compte démo.
