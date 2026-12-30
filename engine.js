@@ -183,6 +183,45 @@ function filter(x, i, g) {
   return out;
 }
 
+/* Score de qualité : confirmations connues à la clôture de la bougie i (aucun regard vers le futur). */
+function quality(x, i, h, tfSec, g) {
+  const s = g.dir, T = trend(h.x, lastClosed(h.x.d, h.sec, x.d[i].t + tfSec)), own = trend(x, i), pat = pattern(x.d, i);
+  const lv = levels(x.pv.filter(p => p.at <= i), g.entry, 0.5 * x.atr[i], 12);
+  const checks = [
+    ['Tendance supérieure forte', T.score * s >= 4],
+    ['Unité d’entrée dans le même sens', own.dir === s],
+    ['Marché avec élan (ADX 20 ou plus)', x.adx[i] >= 20],
+    ['Bon côté de l’EMA200', x.e200[i] !== null && (x.c[i] - x.e200[i]) * s > 0],
+    ['MACD dans le sens', x.macd.hist[i] !== null && x.macd.hist[i] * s > 0],
+    ['Bougie de confirmation', !!pat && pat.dir === s],
+    ['Voie libre jusqu’à 1R', !lv.some(l => (l.p - g.entry) * s > 0 && (l.p - g.entry) * s < g.risk)]
+  ];
+  return { score: checks.filter(c => c[1]).length, max: checks.length, checks };
+}
+
+/* Suivi réel d'un signal enregistré. pending = ordre à déclencher dans les 6 bougies.
+   Cas ambigu dans une même bougie : on compte la perte. */
+function track(p, d, maxBars = 96) {
+  let filled = !p.pending, n = 0, w = 0; const s = p.dir;
+  for (const k of d) {
+    if (k.t <= p.t) continue;
+    const sl = s > 0 ? k.l <= p.sl : k.h >= p.sl;
+    const lost = () => ({ done: true, result: 'SL', r: ((s > 0 ? Math.min(p.sl, k.o) : Math.max(p.sl, k.o)) - p.entry) * s / p.risk });
+    if (!filled) {
+      w++;
+      if (s > 0 ? k.h >= p.trig : k.l <= p.trig) { filled = true; if (sl) return { done: true, result: 'SL', r: -1 }; continue; }
+      if (sl) return { done: true, result: 'Annulé', r: null };
+      if (w >= 6) return { done: true, result: 'Non déclenché', r: null };
+      continue;
+    }
+    n++;
+    if (sl) return lost();
+    if (s > 0 ? k.h >= p.tp : k.l <= p.tp) return { done: true, result: 'TP', r: p.rr };
+    if (n >= maxBars) return { done: true, result: 'Expiré', r: (k.c - p.entry) * s / p.risk };
+  }
+  return { done: false, filled };
+}
+
 /* Simulation : entrée à l'ouverture suivante, coûts inclus, SL prioritaire si SL et TP dans la même bougie.
    Niveaux figés à l'entrée, une seule position à la fois. "open" = position encore en cours. */
 function simulate(x, h, tfSec, o = {}) {
@@ -194,14 +233,14 @@ function simulate(x, h, tfSec, o = {}) {
     const next = i + 1 < x.d.length ? x.d[i + 1].o : o.nextOpen; if (next === undefined) break;
     const s = g.dir, entry = next + s * (spread + slip), risk = (entry - g.sl) * s;
     if (risk <= 0) continue;
-    const tp = entry + s * rr * risk, one = entry + s * risk; let r = null, hit1 = false, j = i + 1;
+    const tp = entry + s * rr * risk, one = entry + s * risk; let r = null, hit1 = false, j = i + 1; const q = quality(x, i, h, tfSec, g).score;
     for (; j < x.d.length; j++) { const k = x.d[j];
       if (s > 0 ? k.l <= g.sl : k.h >= g.sl) { const fill = s > 0 ? Math.min(g.sl, k.o) : Math.max(g.sl, k.o); r = (fill - entry) * s / risk - slip / risk; break; } /* gap : sortie à l'ouverture */
       if (s > 0 ? k.h >= one : k.l <= one) hit1 = true;
       if (s > 0 ? k.h >= tp : k.l <= tp) { r = rr; break; }
       if (j - i >= maxBars) { r = (k.c - entry) * s / risk; break; } }
     if (r === null) { open = { t: x.d[i].t, dir: s, entry, sl: g.sl, tp1: one, tp, rr, risk, atr: g.atr, why: g.why }; break; } /* encore ouverte : hors statistiques */
-    trades.push({ t: x.d[i].t, dir: s, r, hit1, bars: j - i, session: session(x.d[i].t) }); i = j;
+    trades.push({ t: x.d[i].t, dir: s, r, hit1, bars: j - i, session: session(x.d[i].t), q }); i = j;
   }
   return { trades, open };
 }
@@ -252,6 +291,6 @@ function position(p) {
 function aggregateWeek(d) { const out = []; for (const k of d) { const w = Math.floor((k.t / 86400 + 3) / 7) * 7 * 86400 - 3 * 86400, l = out[out.length - 1];
   if (l && l.t === w) { l.h = Math.max(l.h, k.h); l.l = Math.min(l.l, k.l); l.c = k.c; } else out.push({ t: w, o: k.o, h: k.h, l: k.l, c: k.c }); } return out; }
 
-const api = { ema, rsi, atr, adx, macd, bollinger, pivots, structure, fvgs, levels, equals, pattern, prepare, trend, sentiment, lastClosed, evaluate, filter, simulate, backtest, validate, follow, metrics, wilson, session, frequency, position, aggregateWeek, STRATEGIES };
+const api = { ema, rsi, atr, adx, macd, bollinger, pivots, structure, fvgs, levels, equals, pattern, prepare, trend, sentiment, lastClosed, evaluate, filter, simulate, backtest, validate, follow, quality, track, metrics, wilson, session, frequency, position, aggregateWeek, STRATEGIES };
 if (typeof module !== 'undefined') module.exports = api; else root.Engine = api;
 })(this);

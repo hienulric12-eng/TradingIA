@@ -8,9 +8,9 @@ const SYMS = { frxXAUUSD: 'XAUUSD', frxEURUSD: 'EURUSD', frxGBPUSD: 'GBPUSD', fr
 const TFS = { M1: 60, M5: 300, M15: 900, M30: 1800, H1: 3600, H4: 14400, D1: 86400, W1: 604800 };
 const HIGHER = { M1: 'M15', M5: 'H1', M15: 'H1', M30: 'H4', H1: 'H4', H4: 'D1', D1: 'W1' };
 const WEIGHT = { W1: 2, D1: 3, H4: 3, H1: 2, M30: 1, M15: 1, M5: .5, M1: .25 };
-const S = Object.assign({ symbol: 'frxXAUUSD', tf: 'M15', strat: 'repli', balance: 10, riskPct: 2, dailyPct: 6, maxTrades: 2, leverage: 500, watch: Object.keys(SYMS), spread: {}, contract: {}, minLot: {}, newsAt: '', rr: 2 }, store.get('settings', {}));
+const S = Object.assign({ symbol: 'frxXAUUSD', tf: 'M15', strat: 'repli', balance: 10, riskPct: 2, dailyPct: 6, maxTrades: 2, leverage: 500, watch: Object.keys(SYMS), spread: {}, contract: {}, minLot: {}, newsAt: '', rr: 2, minScore: 0 }, store.get('settings', {}));
 const save = () => store.set('settings', S);
-const VERSION = '2.3', cache = {}; /* données conservées séparément par instrument */
+const VERSION = '3.0', cache = {}; /* données conservées séparément par instrument */
 const FIRST = ['frxXAUUSD', 'OTC_NDX', 'OTC_DJI', 'OTC_SPC', 'frxEURUSD', 'frxGBPUSD', 'frxUSDJPY', 'cryBTCUSD'];
 const ALT = { OTC_DJI: /wall street|US ?30/i, OTC_NDX: /tech ?100|nasdaq/i, OTC_SPC: /US ?500|S&P/i, cryBTCUSD: /BTC/i };
 function resolveSymbols() { if (!catalog.length) return; for (const [id, re] of Object.entries(ALT)) { if (catalog.some(c => c.s === id)) continue; const m = catalog.find(c => re.test(c.n)); if (!m) continue;
@@ -67,7 +67,7 @@ async function loadSymbol() {
   if (my === gen) { loading = false; setStatus(); update(); }
 }
 /* Sur le graphique on ne reconstruit pas l'écran : le zoom et le doigt restent en place. */
-function update() { if (view === 'chart' && $('#cv')) { under(); paint(); } else if (!['risk', 'journal', 'settings', 'diag', 'news', 'calendar'].includes(view)) render(); }
+function update() { if (view === 'chart' && $('#cv')) { under(); paint(); } else if (!['risk', 'journal', 'settings', 'diag', 'news', 'calendar', 'scan', 'results'].includes(view)) render(); }
 let raf = 0; function paint() { if (!raf) raf = requestAnimationFrame(() => { raf = 0; draw(); }); }
 function setTf(tf) {
   chartTf = tf; offset = 0;
@@ -98,7 +98,7 @@ function setStatus(txt) {
 const posKey = () => [S.symbol, S.tf, S.strat].join('|');
 const ready = () => !loading && !!ana[S.tf] && !!ana[HIGHER[S.tf]];
 const openPos = () => store.get('positions', []).find(p => p.key === posKey() && !p.done);
-const costs = () => ({ strat: S.strat, spread: spreadOf(S.symbol), slippage: spreadOf(S.symbol) / 3, rr: S.rr, strict: true });
+const costs = (sym = S.symbol) => ({ strat: S.strat, spread: spreadOf(sym), slippage: spreadOf(sym) / 3, rr: S.rr, strict: true });
 function history() {
   const x = ana[S.tf].x, h = HIGHER[S.tf], hx = ana[h].x;
   const key = [posKey(), S.rr, spreadOf(S.symbol), x.d.length, x.d.at(-1).t, hx.d.length].join();
@@ -106,19 +106,24 @@ function history() {
     const sim = E.simulate(x, { x: hx, sec: TFS[h] }, TFS[S.tf], { ...costs(), nextOpen: forming?.o }); bt = { key, ...sim, v: E.validate(sim.trades) }; }
   return bt;
 }
-/* Raisons de ne pas publier une nouvelle position */
-function blocker(p, late = 0.5) {
-  if (now() - lastTick > 300) return 'Données non actualisées (marché fermé ou connexion coupée) : aucune position.';
+/* Raisons liées au marché, puis limites personnelles */
+function marketBlock(p, c) {
+  if (!c.fresh) return 'Données non actualisées (marché fermé ou connexion coupée) : aucune position.';
   if (S.newsAt && Math.abs(new Date(S.newsAt) - Date.now()) < 30 * 60000) return 'Annonce économique importante à moins de 30 minutes : rester dehors.';
-  if ((liveSpread ?? spreadOf(S.symbol)) > 0.2 * p.risk) return 'Spread trop élevé par rapport au stop.';
-  if ((price - p.sl) * p.dir <= 0) return 'Scénario invalidé : le prix a déjà atteint le stop.';
-  if ((price - p.entry) * p.dir >= late * p.risk) return 'Entrée trop tardive : le prix est déjà parti.';
-  const d = day(); if (d.pnl <= -S.balance * S.dailyPct / 100) return 'Limite de perte du jour atteinte : arrêter pour aujourd’hui.';
-  if (d.count >= S.maxTrades) return 'Nombre maximal de trades du jour atteint.';
+  if (c.spread > 0.2 * p.risk) return 'Spread trop élevé par rapport au stop.';
+  if ((c.price - p.sl) * p.dir <= 0) return 'Scénario invalidé : le prix a déjà atteint le stop.';
+  if ((c.price - p.entry) * p.dir >= (c.late ?? 0.5) * p.risk) return 'Entrée trop tardive : le prix est déjà parti.';
   return null;
 }
 const idea = () => { const g = current(); if (g.status === 'open') return g.pos; const q = quick(); return q.status === 'none' ? null : { ...q, tp: q.tp2 }; };
 function day() { const k = new Date().toDateString(), j = store.get('journal', []).filter(t => new Date(t.date).toDateString() === k); return { count: j.length, pnl: j.reduce((s, t) => s + (+t.pnl || 0), 0) }; }
+function limits() {
+  const d = day(); if (d.pnl <= -S.balance * S.dailyPct / 100) return 'Limite de perte du jour atteinte : arrêter pour aujourd’hui.';
+  if (d.count >= S.maxTrades) return 'Nombre maximal de trades du jour atteint.';
+  return null;
+}
+const liveCtx = late => ({ price, fresh: now() - lastTick <= 300, spread: liveSpread ?? spreadOf(S.symbol), late });
+const blocker = (p, late = 0.5) => marketBlock(p, liveCtx(late)) || limits();
 function current() {
   const pos = openPos(); if (pos) return { status: 'open', pos };
   const none = (reason, extra) => ({ status: 'none', reason, ...extra });
@@ -132,29 +137,63 @@ function current() {
   if (g.status === 'pending') { const f = E.filter(x, x.d.length - 1, g); return none(f.length ? 'Filtre strict : ' + f.join(', ') + '.' : 'Configuration en préparation : attendre ' + g.waitFor + '.', { pending: f.length ? null : g }); }
   return none(g.status === 'none' ? g.reason : 'Pas de nouvelle entrée pour le moment : attendre la prochaine configuration.');
 }
-/* Signal rapide (comme en v2.0) : sans filtre ni validation, recalculé à chaque bougie */
-function quick() {
+/* Signal rapide (comme en v2.0) : sans filtre ni validation, avec un score de qualité */
+function rawQuick() {
   if (!ready()) return { status: 'none', reason: 'Données en cours de chargement ou insuffisantes.' };
-  const x = ana[S.tf].x, h = HIGHER[S.tf], g = E.evaluate(x, x.d.length - 1, { x: ana[h].x, sec: TFS[h] }, TFS[S.tf], S.strat);
-  if (g.status === 'none') return g;
-  const block = blocker(g, 1); return block ? { status: 'none', reason: block } : g;
+  const x = ana[S.tf].x, h = HIGHER[S.tf], i = x.d.length - 1, hh = { x: ana[h].x, sec: TFS[h] };
+  const g = E.evaluate(x, i, hh, TFS[S.tf], S.strat);
+  return g.status === 'none' ? g : { ...g, q: E.quality(x, i, hh, TFS[S.tf], g) };
+}
+function quick() {
+  const g = rawQuick(); if (g.status === 'none') return g;
+  const block = blocker(g, 1); if (block) return { status: 'none', reason: block };
+  return g.q.score < S.minScore ? { status: 'none', reason: 'Signal écarté par le mode précis : score ' + g.q.score + '/' + g.q.max + '.' } : g;
 }
 let qs = null;
 function quickStats() {
   const x = ana[S.tf].x, key = [posKey(), S.rr, spreadOf(S.symbol), x.d.length, x.d.at(-1).t].join();
-  if (!qs || qs.key !== key) qs = { key, m: runBacktest(S.strat, false).m };
-  return qs.m;
+  if (!qs || qs.key !== key) qs = { key, trades: runBacktest(S.strat, false).trades };
+  return qs.trades;
 }
+const tiles = (entry, sl, tp, label = 'Objectif') => `<div class="tiles"><div><small>Entrée</small><b>${entry}</b></div><div class="t-sl"><small>Stop Loss</small><b>${sl}</b></div><div class="t-tp"><small>${label}</small><b>${tp}</b></div></div>`;
+const meter = q => `<div class="meter" role="img" aria-label="Qualité ${q.score} sur ${q.max}">${Array.from({ length: q.max }, (_, i) => `<i class="${i < q.score ? (q.score >= 5 ? 'hi' : 'mid') : ''}"></i>`).join('')}<span>Qualité ${q.score}/${q.max}</span></div>`;
+const modeChips = () => `<div class="chips">${[[0, 'Tous les signaux'], [5, 'Mode précis (5/7 et plus)']].map(m => `<button data-min="${m[0]}" class="${+S.minScore === m[0] ? 'on' : ''}">${m[1]}</button>`).join('')}</div>`;
 function quickCard() {
   const g = quick();
-  if (g.status === 'none') return card('Signal rapide ' + S.tf, `<b class="ac">NO TRADE</b> · ${esc(g.reason)}`, 'warn');
-  const m = quickStats(), q = size({ ...g, tp: g.tp2 }), buy = g.dir > 0;
-  return card((g.status === 'confirmed' ? 'Signal rapide confirmé ' : 'Signal rapide à anticiper ') + S.tf, `<div class="big ${cls(g.dir)}">${buy ? 'BUY ▲' : 'SELL ▼'}</div>
-    ${g.waitFor ? `<p class="ac">Attendre ${g.waitFor}.</p>` : ''}${rowsHtml([['Entrée', fmt(g.entry)], ['Stop Loss', fmt(g.sl)], ['TP1', fmt(g.tp1)], ['TP2', fmt(g.tp2)], ['TP3', fmt(g.tp3)]])}
+  if (g.status === 'none') return modeChips() + card('Signal rapide ' + S.tf, `<b class="ac">NO TRADE</b> · ${esc(g.reason)}`, 'warn');
+  const all = quickStats(), same = all.filter(t => (t.q >= 5) === (g.q.score >= 5)), m = E.metrics(same), q = size({ ...g, tp: g.tp2 }), buy = g.dir > 0;
+  return modeChips() + card((g.status === 'confirmed' ? 'Signal rapide confirmé ' : 'Signal rapide à anticiper ') + S.tf, `<div class="big ${cls(g.dir)}">${buy ? 'BUY ▲' : 'SELL ▼'}</div>${meter(g.q)}
+    ${g.waitFor ? `<p class="ac">Attendre ${g.waitFor}.</p>` : ''}${tiles(fmt(g.entry), fmt(g.sl), fmt(g.tp2), 'TP2')}${rowsHtml([['TP1', fmt(g.tp1)], ['TP3', fmt(g.tp3)]])}
     ${q && !q.ok ? `<p class="dn sm"><b>Trop gros pour ${esc(S.balance)} $ :</b> le lot minimum risque ${money(q.loss)} (${q.lossPct.toFixed(0)} % du compte).</p>` : q ? `<p class="sm">Lot maximal : <b>${q.lot}</b> · perte au SL ${money(q.loss)}</p>` : ''}
-    <p class="sm ac">Non validé : plus risqué qu’une position validée.</p><p class="sm mu">Passé : ${m.n ? pct(m.winRate) + ' de gains sur ' + m.n + ' trades, ' + m.exp.toFixed(2) + ' R par trade en moyenne' : 'aucun trade à mesurer'}.</p>`, buy ? 'good' : 'bad');
+    <p class="sm mu">${g.q.checks.map(c => (c[1] ? '✓ ' : '✗ ') + c[0]).join(' · ')}</p>
+    <p class="sm ac">Non validé : plus risqué qu’une position validée.</p><p class="sm mu">Passé, signaux de qualité ${g.q.score >= 5 ? '5 à 7' : '0 à 4'} : ${m.n ? pct(m.winRate) + ' de gains sur ' + m.n + ' trades, ' + m.exp.toFixed(2) + ' R par trade en moyenne' : 'aucun trade à mesurer'}.</p>`, buy ? 'good' : 'bad');
+}
+
+/* ---------- Résultats réels : chaque signal vu est noté ---------- */
+function record(kind, sym, tf, g, nextOpen, q, dp) {
+  const list = store.get('track', []), key = [sym, tf, S.strat, kind].join('|');
+  if (list.some(p => p.key === key && (!p.done || p.t >= g.t))) return false;
+  const s = g.dir, cost = spreadOf(sym) * 4 / 3; let p;
+  if (kind === 'valide') p = { entry: g.entry, sl: g.sl, tp: g.tp, rr: g.rr, risk: g.risk };
+  else {
+    const base = kind === 'anticipe' ? g.entry : nextOpen; if (base === undefined || base === null) return false;
+    const entry = base + s * cost, risk = (entry - g.sl) * s; if (!(risk > 0)) return false;
+    p = { entry, sl: g.sl, tp: entry + s * S.rr * risk, rr: S.rr, risk, ...(kind === 'anticipe' ? { pending: true, trig: g.entry } : {}) };
+  }
+  list.unshift({ ...p, key, kind, sym, tf, strat: S.strat, t: g.t, dir: s, q, pip: dp, done: false });
+  return store.set('track', list.slice(0, 500));
+}
+function followTrack(sym, tf, d, final) {
+  const list = store.get('track', []); let changed = false;
+  for (const p of list) {
+    if (p.done || p.sym !== sym || p.tf !== tf || !d || !d.length) continue;
+    if (d[0].t > p.t) { if (final) { Object.assign(p, { done: true, result: 'Inconnu', r: null }); changed = true; } continue; }
+    const f = E.track(p, d); if (f.done) { Object.assign(p, { done: true, result: f.result, r: f.r }); changed = true; }
+  }
+  if (changed) store.set('track', list);
 }
 function updatePositions() {
+  if (!loading) for (const tf in raw) followTrack(S.symbol, tf, raw[tf]);
   const list = store.get('positions', []); let changed = false;
   for (const p of list) {
     if (p.done || p.sym !== S.symbol) continue; const d = raw[p.tf]; if (!d || !d.length || loading) continue;
@@ -172,11 +211,15 @@ function publish() {
   if (list.some(p => p.key === posKey() && p.t >= o.t)) return; /* une position terminée ne réapparaît pas */
   list.unshift({ ...o, id, key: posKey(), sym: S.symbol, tf: S.tf, strat: S.strat, pip, done: false,
     stats: { n: b.v.m.n, win: b.v.m.winRate, ci: b.v.ci, exp: b.v.m.exp } });
+  record('valide', S.symbol, S.tf, o, null, null, pip);
   if (store.set('positions', list.slice(0, 200))) alertOnce(id, name(S.symbol) + ' : position ' + (o.dir > 0 ? 'BUY' : 'SELL') + ' (' + S.tf + ')');
 }
 function updateSignals(fresh) {
   const x = ana[S.tf] && ana[S.tf].x; if (!x) return;
   updatePositions(); publish();
+  const r = rawQuick();
+  if (r.status !== 'none' && !marketBlock(r, liveCtx(1))) { const forming = (raw[S.tf] || []).find(k => k.t > r.t);
+    record(r.status === 'confirmed' ? 'confirme' : 'anticipe', S.symbol, S.tf, r, forming?.o ?? price, r.q.score, pip); }
   const q = quick(); if (q.status === 'confirmed') alertOnce('q|' + posKey() + '|' + q.t, name(S.symbol) + ' : signal rapide ' + (q.dir > 0 ? 'BUY' : 'SELL') + ' (' + S.tf + ', non validé)');
   if (!fresh) return; /* pas d'alerte de marché au simple changement d'actif ou d'unité */
   const i = x.d.length - 1, key = S.symbol + S.tf + x.d[i].t, ev = x.st.events.find(e => e.i === i), sw = x.st.sweeps.find(e => e.i === i);
@@ -206,6 +249,7 @@ const statText = st => 'sur ' + st.n + ' trades passés, ' + pct(st.win) + ' ont
 const convOf = () => S.symbol.endsWith('JPY') ? (usdjpy ? 1 / usdjpy : NaN) : 1;
 const size = g => E.position({ balance: +S.balance, riskPct: +S.riskPct, entry: g.entry, sl: g.sl, tp: g.tp, contract: contractOf(S.symbol), conv: convOf(), minLot: minLotOf(S.symbol), leverage: +S.leverage });
 
+const posTiles = p => tiles(fmt(p.entry), fmt(p.sl), fmt(p.tp), 'TP (' + p.rr + 'R)');
 const posRows = p => [['Entrée (coûts estimés inclus)', fmt(p.entry)], ['Stop Loss', fmt(p.sl)], ['Repère 1R', fmt(p.tp1)], ['Objectif TP (' + p.rr + 'R)', fmt(p.tp)]];
 const signalCard = () => validCard() + quickCard();
 function validCard() {
@@ -220,6 +264,65 @@ function validCard() {
   <p class="sm"><b>Résultats passés :</b> ${statText(p.stats)}</p><p class="sm"><b>Raisons :</b> ${p.why.map(esc).join(' · ')}</p><p class="sm"><b>Les niveaux ne changent plus.</b> La position se ferme au SL, au TP ou après 96 bougies.</p><p class="sm ac">Elle peut perdre : aucune position n’est garantie.</p><p class="sm mu">Prix du flux Deriv : vérifiez le prix et le spread dans MT5 avant toute entrée.</p></div>`;
 }
 const dur = s => s < 3600 ? Math.round(s / 60) + ' min' : s < 86400 ? (s / 3600).toFixed(1) + ' h' : (s / 86400).toFixed(1) + ' j';
+
+/* ---------- Scanner : tous les actifs suivis ---------- */
+let scan = { tf: null, at: 0, rows: {}, busy: false, gen: 0 };
+async function fetchTf(sym, tf, count) { return tf === 'W1' ? E.aggregateWeek(await candles(sym, 86400, 3000)) : await candles(sym, TFS[tf], count); }
+async function scanOne(sym, tf) {
+  const h = HIGHER[tf], sec = TFS[tf], C = cache[sym] || (cache[sym] = { raw: {}, pip: 2 });
+  const d = await fetchTf(sym, tf, 5000), hd = await fetchTf(sym, h, 5000), last = d.at(-1);
+  if (!last) return { sym, state: 'Aucune donnée', rank: 9 };
+  const closed = d.filter(k => k.t + sec <= now()), hclosed = hd.filter(k => k.t + TFS[h] <= now());
+  if (closed.length < 260 || hclosed.length < 60) return { sym, state: 'Historique insuffisant', rank: 9 };
+  const x = E.prepare(closed), hh = { x: E.prepare(hclosed), sec: TFS[h] }, i = x.d.length - 1;
+  const fresh = now() - last.t < sec + 300, ctx = late => ({ price: last.c, fresh, spread: spreadOf(sym), late });
+  const forming = d.find(k => k.t > x.d[i].t), sim = E.simulate(x, hh, sec, { ...costs(sym), nextOpen: forming?.o }), v = E.validate(sim.trades);
+  followTrack(sym, tf, d);
+  const row = { sym, price: last.c, pip: C.pip, trend: E.trend(x), fresh, rank: 5, state: fresh ? 'Aucune configuration' : 'Marché fermé ou prix ancien' };
+  const g = E.evaluate(x, i, hh, sec, S.strat);
+  if (g.status !== 'none') {
+    const q = E.quality(x, i, hh, sec, g), why = marketBlock(g, ctx(1)) || limits();
+    if (!marketBlock(g, ctx(1))) record(g.status === 'confirmed' ? 'confirme' : 'anticipe', sym, tf, g, forming?.o ?? last.c, q.score, C.pip);
+    if (why) row.state = why;
+    else if (q.score < S.minScore) row.state = 'Écarté par le mode précis (' + q.score + '/7)';
+    else Object.assign(row, { sig: g, q, rank: g.status === 'confirmed' ? 2 : 3 });
+  }
+  const o = sim.open, pos = store.get('positions', []).find(p => p.key === [sym, tf, S.strat].join('|') && !p.done);
+  if (pos && !E.follow(pos, d).done) { row.valid = pos; row.rank = 1; }
+  else if (o && v.ok && !E.follow(o, d).done && !marketBlock(o, ctx(0.5)) && !limits()) { row.valid = o; row.rank = 1; record('valide', sym, tf, o, null, null, C.pip); }
+  return row;
+}
+async function runScan() {
+  const my = ++scan.gen, tf = scan.tf || S.tf; Object.assign(scan, { tf, rows: {}, busy: true, at: 0 });
+  const show = () => { if (view === 'scan') render(); };
+  show();
+  for (const sym of [...S.watch]) {
+    let row; try { row = await scanOne(sym, tf); } catch (e) { row = { sym, state: 'Erreur : ' + e.message, rank: 9 }; }
+    if (my !== scan.gen) return; scan.rows[sym] = row; show(); await new Promise(r => setTimeout(r, 0));
+  }
+  scan.busy = false; scan.at = Date.now(); show();
+  const found = Object.values(scan.rows).filter(r => r.valid || r.sig?.status === 'confirmed');
+  if (found.length) alertOnce('scan' + tf + found.map(r => r.sym + (r.valid || r.sig).t).join(), 'Scanner ' + tf + ' : signal sur ' + found.map(r => name(r.sym)).join(', '));
+}
+function scanRow(r) {
+  const s = r.valid || r.sig, label = r.valid ? 'Position validée' : r.sig ? (r.sig.status === 'confirmed' ? 'Confirmé' : 'À anticiper') : '';
+  const f = v => fmt(v, r.pip);
+  return `<button class="scan ${s ? (s.dir > 0 ? 'good' : 'bad') : ''}" data-open="${esc(r.sym)}"><span class="scan-top"><b>${esc(name(r.sym))}</b>${r.trend ? `<span class="${cls(r.trend.dir)} sm">${arrow(r.trend.dir)} ${r.trend.label}</span>` : ''}</span>
+    ${s ? `<span class="scan-sig"><b class="${cls(s.dir)}">${s.dir > 0 ? 'BUY ▲' : 'SELL ▼'}</b><span class="tag">${label}</span>${r.q && !r.valid ? meter(r.q) : ''}</span><span class="sm mu">Entrée ${f(s.entry)} · SL ${f(s.sl)} · TP ${f(r.valid ? s.tp : s.tp2)}</span>` : `<span class="sm mu">${esc(r.state)}</span>`}</button>`;
+}
+const summary = a => { const d = a.filter(p => p.done && p.r !== null && p.r !== undefined), w = d.filter(p => p.r > 0).length, t = d.reduce((s, p) => s + p.r, 0); return { n: d.length, win: d.length ? w / d.length : 0, total: t, avg: d.length ? t / d.length : 0, open: a.filter(p => !p.done).length }; };
+const KINDS = { valide: 'Position validée', confirme: 'Rapide confirmé', anticipe: 'Rapide à anticiper' };
+const sumTable = (head, groups) => `<table><tr><th>${head}</th><th>Finis</th><th>Gagnés</th><th>Total</th></tr>${groups.map(([k, v]) => { const m = summary(v); return `<tr><td>${esc(k)}</td><td>${m.n}${m.open ? ` <span class="mu">+${m.open}</span>` : ''}</td><td>${m.n ? pct(m.win) : '—'}</td><td class="${cls(m.total)}">${m.n ? m.total.toFixed(1) + ' R' : '—'}</td></tr>`; }).join('')}</table>`;
+let checking = false;
+async function refreshTrack() {
+  if (checking) return; checking = true; render();
+  const pairs = [...new Set(store.get('track', []).filter(p => !p.done).map(p => p.sym + '|' + p.tf))];
+  for (const k of pairs) { const [sym, tf] = k.split('|'); try {
+    const oldest = Math.min(...store.get('track', []).filter(p => !p.done && p.sym === sym && p.tf === tf).map(p => p.t));
+    let d = await fetchTf(sym, tf, 1000); if (d.length && d[0].t > oldest) d = await fetchTf(sym, tf, 5000); followTrack(sym, tf, d, true);
+  } catch (e) { toast(name(sym) + ' : ' + e.message); } }
+  checking = false; if (view === 'results') render();
+}
 
 /* ---------- Sessions ---------- */
 const SESS = [['Sydney', 'Australia/Sydney', 7, 16], ['Tokyo', 'Asia/Tokyo', 9, 18], ['Londres', 'Europe/London', 8, 17], ['New York', 'America/New_York', 8, 17]];
@@ -237,6 +340,25 @@ const rowsHtml = a => a.map(r => `<div class="row"><span>${r[0]}</span><span>${r
 const card = (t, b, c = '') => `<div class="card ${c}"><h2>${t}</h2>${b}</div>`;
 function mood() { let s = 0, w = 0; const f = []; for (const tf in ana) { const t = ana[tf].trend; if (!t.ok) continue; s += t.score * WEIGHT[tf]; w += WEIGHT[tf]; f.push(tf + ' ' + (t.score > 0 ? '+' : '') + t.score); } return w ? { v: s / w, label: E.sentiment(s / w), f } : null; }
 const VIEWS = {
+  scan() {
+    const rows = Object.values(scan.rows).sort((a, b) => a.rank - b.rank || (b.q?.score || 0) - (a.q?.score || 0)), tf = scan.tf || S.tf;
+    return `<div class="chips">${['M5', 'M15', 'M30', 'H1', 'H4'].map(t => `<button data-scantf="${t}" class="${t === tf ? 'on' : ''}">${t}</button>`).join('')}</div>${modeChips()}
+    <button class="btn go" data-scan="1">${scan.busy ? 'Analyse… ' + rows.length + ' / ' + S.watch.length : 'Actualiser le scanner'}</button>
+    <p class="sm mu">${scan.at ? 'Mis à jour à ' + new Date(scan.at).toLocaleTimeString('fr-FR') + '. ' : ''}Stratégie : ${E.STRATEGIES[S.strat]}. Touche un actif pour ouvrir son graphique.</p>${rows.map(scanRow).join('')}`;
+  },
+  results() {
+    const l = store.get('track', []), order = ['valide', 'confirme', 'anticipe'];
+    const uniq = [...l].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind)).filter((p, i, a) => a.findIndex(o => o.sym === p.sym && o.tf === p.tf && o.t === p.t && o.dir === p.dir) === i), all = summary(uniq);
+    if (!l.length) return card('Résultats réels', '<p>Aucun signal noté pour le moment.</p><p class="sm mu">Ouvre le graphique ou le Scanner : chaque signal vu sera noté, puis marqué gagné ou perdu.</p>');
+    const by = (key, src = l) => Object.entries(src.reduce((g, p) => ((g[key(p)] = g[key(p)] || []).push(p), g), {}));
+    return `<button class="btn go" data-refresh="1">${checking ? 'Vérification…' : 'Vérifier les signaux en cours'}</button><p></p>`
+      + card('Depuis le début', `<div class="tiles"><div><small>Terminés</small><b>${all.n}</b></div><div><small>Gagnés</small><b>${all.n ? pct(all.win) : '—'}</b></div><div class="${all.total >= 0 ? 't-tp' : 't-sl'}"><small>Total</small><b>${all.total.toFixed(1)} R</b></div></div><p class="sm mu">1 R = ce que tu risques sur un trade. ${all.open} en cours. Un même signal n’est compté qu’une fois.</p>${all.n < 30 ? '<p class="sm ac">Moins de 30 résultats : trop tôt pour conclure.</p>' : ''}`)
+      + card('Par type de signal', sumTable('Type', by(p => KINDS[p.kind])))
+      + card('Par qualité', sumTable('Score', by(p => p.q === null || p.q === undefined ? 'Validée' : p.q >= 5 ? '5 à 7' : '0 à 4')))
+      + card('Par actif', sumTable('Actif', by(p => name(p.sym), uniq)))
+      + card('Derniers signaux', `<table><tr><th>Actif / heure</th><th>Sens</th><th>Entrée</th><th>Résultat</th></tr>${l.slice(0, 40).map(p => `<tr><td>${esc(name(p.sym))} ${p.tf}<br><span class="mu sm">${when(p.t)} · ${KINDS[p.kind]}</span></td><td class="${cls(p.dir)}">${p.dir > 0 ? 'BUY' : 'SELL'}</td><td>${fmt(p.entry, p.pip)}</td><td class="${p.done && p.r !== null ? cls(p.r) : 'mu'}">${p.done ? p.result : 'En cours'}</td></tr>`).join('')}</table>`)
+      + '<p class="sm mu">Seuls les signaux apparus pendant que l’application était ouverte sont notés. Coûts estimés inclus. Ce n’est pas le résultat de tes trades réels : note-les dans le Journal.</p>';
+  },
   home() {
     const m = mood(), x = ana[S.tf]?.x, a = x ? x.atr.at(-1) : null, d = day(), active = sessions().filter(s => s.active).map(s => s.n);
     return signalCard() + card('Marché', rowsHtml([['Tendance ' + S.tf, ana[S.tf] ? `<span class="${cls(ana[S.tf].trend.dir)}">${ana[S.tf].trend.label}</span>` : '—'], ['Direction privilégiée', m ? (m.v > 1.5 ? '<span class="up">Achat</span>' : m.v < -1.5 ? '<span class="dn">Vente</span>' : 'Aucune') : '—'], ['Sentiment technique', m ? m.label : '—'], ['ATR ' + S.tf, fmt(a)], ['Volatilité', x ? (a > 1.3 * x.atr.slice(-200).reduce((s, v) => s + v, 0) / Math.min(200, x.atr.length) ? '<span class="ac">Élevée</span>' : 'Normale') : '—'], ['Spread', liveSpread ? fmt(liveSpread) : fmt(spreadOf(S.symbol)) + ' (saisi)'], ['Force du dollar (jour)', usd === null ? '—' : `<span class="${cls(usd)}">${usd > 0 ? '+' : ''}${usd.toFixed(2)} %</span>`], ['Sessions ouvertes', active.join(', ') || 'Aucune'], ['Prochaine annonce saisie', S.newsAt ? new Date(S.newsAt).toLocaleString('fr-FR') : 'Non renseignée']]) + (m ? `<p class="sm mu">Scores par unité (−5 à +5) : ${m.f.join(' · ')}</p>` : ''))
@@ -280,7 +402,7 @@ const VIEWS = {
     const group = (label, key) => { const g = {}; (rows.find(r => r[0] === E.STRATEGIES[S.strat])?.[1].trades || []).forEach(t => (g[key(t)] = g[key(t)] || []).push(t)); return card(label, `<table><tr><th></th><th>Trades</th><th>Gagnants</th><th>Espérance</th></tr>${Object.entries(g).map(([k, v]) => { const x = E.metrics(v); return `<tr><td>${k}</td><td>${x.n}</td><td>${Math.round(x.winRate * 100)} %</td><td class="${cls(x.exp)}">${x.exp.toFixed(2)} R</td></tr>`; }).join('')}</table>`); };
     return card(`Backtest ${name(S.symbol)} ${S.tf}`, `<p class="sm mu">${n} bougies réelles${n ? ' du ' + when(ana[S.tf].x.d[0].t) + ' au ' + when(ana[S.tf].x.d.at(-1).t) : ''}. Coûts : spread ${spreadOf(S.symbol)} + glissement. Sortie à ${S.rr}R, au SL ou après 96 bougies. Filtre strict appliqué.</p><button class="btn" id="more">Charger plus d’historique</button>
     <table><tr><th></th>${rows.map(r => `<th>${r[0]}</th>`).join('')}</tr>${m('Trades', x => x.n)}${m('Réussite', x => Math.round(x.winRate * 100) + ' %')}${m('Profit factor', x => isFinite(x.pf) ? x.pf.toFixed(2) : '∞')}${m('Drawdown max', x => x.dd.toFixed(1) + ' R')}${m('Gain moyen', x => x.avgWin.toFixed(2) + ' R')}${m('Perte moyenne', x => x.avgLoss.toFixed(2) + ' R')}${m('Espérance', x => `<span class="${cls(x.exp)}">${x.exp.toFixed(2)} R</span>`)}${m('Total', x => x.total.toFixed(1) + ' R')}</table>
-    ${rows.map(r => `<p class="sm ${r[1].v.ok ? 'up' : 'dn'}">${r[0]} : ${r[1].v.ok ? 'validée' : 'non validée, ' + r[1].v.reason}</p>`).join('')}<p class="sm">Une stratégie validée sur le passé peut perdre ensuite. En essayer beaucoup augmente les bons résultats dus au hasard. Moins de 100 trades ne prouve rien.</p>`) + card('Effet du filtre strict', `<table><tr><th></th><th>Sans filtre</th><th>Avec filtre</th></tr>${Object.entries(E.STRATEGIES).map(([k, v]) => { const a = runBacktest(k, false), b = runBacktest(k); return a ? `<tr><td>${v}</td><td>${a.m.n} tr. · ${a.m.exp.toFixed(2)} R</td><td>${b.m.n} tr. · ${b.m.exp.toFixed(2)} R</td></tr>` : ''; }).join('')}</table><p class="sm mu">Nombre de trades et gain moyen par trade.</p>`) + group('Par session', t => t.session) + group('Par sens', t => t.dir > 0 ? 'Achats' : 'Ventes') + group('Par mois', t => new Date(t.t * 1000).toISOString().slice(0, 7));
+    ${rows.map(r => `<p class="sm ${r[1].v.ok ? 'up' : 'dn'}">${r[0]} : ${r[1].v.ok ? 'validée' : 'non validée, ' + r[1].v.reason}</p>`).join('')}<p class="sm">Une stratégie validée sur le passé peut perdre ensuite. En essayer beaucoup augmente les bons résultats dus au hasard. Moins de 100 trades ne prouve rien.</p>`) + card('Effet du filtre strict', `<table><tr><th></th><th>Sans filtre</th><th>Avec filtre</th></tr>${Object.entries(E.STRATEGIES).map(([k, v]) => { const a = runBacktest(k, false), b = runBacktest(k); return a ? `<tr><td>${v}</td><td>${a.m.n} tr. · ${a.m.exp.toFixed(2)} R</td><td>${b.m.n} tr. · ${b.m.exp.toFixed(2)} R</td></tr>` : ''; }).join('')}</table><p class="sm mu">Nombre de trades et gain moyen par trade.</p>`) + group('Par score de qualité', t => t.q >= 5 ? '5 à 7' : '0 à 4') + group('Par session', t => t.session) + group('Par sens', t => t.dir > 0 ? 'Achats' : 'Ventes') + group('Par mois', t => new Date(t.t * 1000).toISOString().slice(0, 7));
   },
   journal() {
     const j = store.get('journal', []), since = d => j.filter(t => Date.now() - new Date(t.date) < d * 864e5 && t.pnl !== ''), sum = a => a.reduce((s, t) => s + (+t.pnl || 0), 0);
@@ -304,12 +426,13 @@ const VIEWS = {
     + card('Sauvegarde et synchronisation', '<button class="btn" id="exp">Exporter</button><label>Importer une sauvegarde</label><input type="file" id="imp" accept="application/json">');
   }
 };
-const NAV = [['chart', 'Graphique'], ['home', 'Tableau'], ['signals', 'Signaux'], ['risk', 'Risque'], ['menu', 'Plus']];
-VIEWS.menu = () => [['analysis', 'Analyse du marché'], ['forecast', 'Prévisions'], ['calendar', 'Calendrier économique'], ['news', 'Actualités'], ['sessions', 'Sessions'], ['backtest', 'Backtesting'], ['journal', 'Journal'], ['settings', 'Paramètres'], ['diag', 'Vérification des données']].map(v => `<p style="margin-bottom:8px"><button class="btn" style="width:100%;text-align:left" data-go="${v[0]}">${v[1]}</button></p>`).join('');
+const ICONS = { chart: '<path d="M7 4v3m0 8v5M17 2v5m0 7v4"/><rect x="4.5" y="7" width="5" height="8" rx="1"/><rect x="14.5" y="7" width="5" height="7" rx="1"/>', scan: '<circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/>', results: '<path d="M4 20V11m8 9V4m8 16v-6"/>', risk: '<path d="M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6z"/>', menu: '<path d="M4 7h16M4 12h16M4 17h16"/>' };
+const NAV = [['chart', 'Graphique'], ['scan', 'Scanner'], ['results', 'Résultats'], ['risk', 'Risque'], ['menu', 'Plus']];
+VIEWS.menu = () => [['signals', 'Positions validées'], ['home', 'Tableau de bord'], ['analysis', 'Analyse du marché'], ['forecast', 'Prévisions'], ['calendar', 'Calendrier économique'], ['news', 'Actualités'], ['sessions', 'Sessions'], ['backtest', 'Backtesting'], ['journal', 'Journal'], ['settings', 'Paramètres'], ['diag', 'Vérification des données']].map(v => `<button class="item" data-go="${v[0]}">${v[1]}<span>›</span></button>`).join('');
 
 function render() {
-  $('#nav').innerHTML = NAV.map(n => `<button data-go="${n[0]}" class="${n[0] === view ? 'on' : ''}">${n[1]}</button>`).join('');
-  try { $('#view').innerHTML = (loading && !['chart', 'journal', 'settings', 'sessions', 'calendar', 'news', 'menu', 'diag'].includes(view)) ? card('Chargement', 'Récupération des données de marché…') : VIEWS[view](); }
+  $('#nav').innerHTML = NAV.map(n => `<button data-go="${n[0]}" class="${n[0] === view ? 'on' : ''}"><svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[n[0]]}</svg>${n[1]}</button>`).join('');
+  try { $('#view').innerHTML = (loading && !['chart', 'scan', 'results', 'journal', 'settings', 'sessions', 'calendar', 'news', 'menu', 'diag'].includes(view)) ? card('Chargement', 'Récupération des données de marché…') : VIEWS[view](); }
   catch (e) { $('#view').innerHTML = card('Erreur', esc(e.message), 'bad'); return; }
   if (view === 'chart') { setupChart(); under(); for (const id of ['#assets', '#tfs']) { const box = $(id), on = box && box.querySelector('.on'); if (on) box.scrollLeft = on.offsetLeft - box.clientWidth / 2; } } if (view === 'risk') calcRisk();
   if (view === 'calendar') widget('events', { colorTheme: 'dark', isTransparent: false, width: '100%', height: '100%', locale: 'fr', importanceFilter: '0,1', countryFilter: 'us,eu,gb,jp,au' });
@@ -339,7 +462,7 @@ function under() {
   if (!HIGHER[chartTf]) { box.innerHTML = box.shown = trendCard() + card('W1', 'Lecture de la tendance seulement : pas de signal sur cette unité.'); return; }
   const g = current();
   const html = loading ? card(name(S.symbol), 'Actualisation des données…') : g.status === 'none' ? card('Position validée ' + S.tf, `<b class="ac">NO TRADE</b> · ${esc(g.reason)}`, 'warn')
-    : card('Position validée ' + S.tf, `<div class="big ${cls(g.pos.dir)}">${g.pos.dir > 0 ? 'BUY ▲' : 'SELL ▼'}</div>${rowsHtml(posRows(g.pos))}<p class="sm mu">${pct(g.pos.stats.win)} de gains sur ${g.pos.stats.n} trades passés. Aucune garantie.</p><p><button class="btn" data-go="signals">Détails et risque</button></p>`, g.pos.dir > 0 ? 'good' : 'bad');
+    : card('Position validée ' + S.tf, `<div class="big ${cls(g.pos.dir)}">${g.pos.dir > 0 ? 'BUY ▲' : 'SELL ▼'}</div>${posTiles(g.pos)}${rowsHtml([['Repère 1R', fmt(g.pos.tp1)]])}<p class="sm mu">${pct(g.pos.stats.win)} de gains sur ${g.pos.stats.n} trades passés. Aucune garantie.</p><p><button class="btn" data-go="signals">Détails et risque</button></p>`, g.pos.dir > 0 ? 'good' : 'bad');
   const full = trendCard() + html + (loading ? '' : quickCard()); if (box.shown !== full) box.innerHTML = box.shown = full;
 }
 /* signaux passés : calculés sans regard vers le futur, une fois par analyse */
@@ -422,7 +545,14 @@ function fillSelects() {
 function shrink(file) { return new Promise(ok => { const img = new Image(), u = URL.createObjectURL(file); img.onload = () => { const k = Math.min(1, 700 / img.width), c = document.createElement('canvas'); c.width = img.width * k; c.height = img.height * k; c.getContext('2d').drawImage(img, 0, 0, c.width, c.height); URL.revokeObjectURL(u); ok(c.toDataURL('image/jpeg', .6)); }; img.onerror = () => ok(''); img.src = u; }); }
 document.addEventListener('click', async e => {
   const b = e.target.closest('button'); if (!b) return; const d = b.dataset;
-  if (d.go) { view = d.go; if (view === 'chart' && chartTf !== 'W1') chartTf = S.tf; render(); scrollTo(0, 0); }
+  if (d.go) { view = d.go; if (view === 'chart' && chartTf !== 'W1') chartTf = S.tf; render(); scrollTo(0, 0);
+    if (view === 'scan' && !scan.busy && Date.now() - scan.at > 120000) runScan(); if (view === 'results') refreshTrack(); }
+  else if (d.scan) { if (!scan.busy) runScan(); }
+  else if (d.scantf) { scan.tf = d.scantf; runScan(); }
+  else if (d.refresh) refreshTrack();
+  else if (d.min !== undefined) { S.minScore = +d.min; save(); if (view === 'scan') runScan(); else { under(); paint(); if (view !== 'chart') render(); } }
+  else if (d.open) { const same = d.open === S.symbol; view = 'chart'; S.tf = chartTf = scan.tf || S.tf; S.symbol = d.open; offset = 0; bt = null; save(); fillSelects();
+    if (same) { if (!loading) updateSignals(); render(); deepen(S.tf); deepen(HIGHER[S.tf]); } else loadSymbol(); scrollTo(0, 0); }
   else if (d.asset) selectAsset(d.asset);
   else if (d.tf) setTf(d.tf);
   else if (b.id === 'check') runCheck(b);
@@ -435,14 +565,14 @@ document.addEventListener('click', async e => {
   else if (b.id === 'more') { const tf = S.tf, sym = S.symbol; b.textContent = 'Chargement…'; try { for (let k = 0; k < 3; k++) { const d0 = raw[tf]; const older = await candles(sym, TFS[tf], 5000, d0[0].t - 1); if (sym !== S.symbol || tf !== S.tf) return; const add = older.filter(c => c.t < raw[tf][0].t); if (!add.length) { toast('Plus d’historique disponible.'); break; } raw[tf] = add.concat(raw[tf]); }
       const h = HIGHER[tf]; if (h !== 'W1') { const older = await candles(sym, TFS[h], 5000); if (older.length > raw[h].length) raw[h] = older; } } catch (err) { toast(err.message); } analyse(); render(); }
   else if (b.id === 'notif') { if (!('Notification' in window)) return toast('Notifications indisponibles : installez l’application sur l’écran d’accueil.'); toast('Notifications : ' + await Notification.requestPermission()); }
-  else if (b.id === 'exp') { const data = JSON.stringify({ settings: S, journal: store.get('journal', []), positions: store.get('positions', []) }), a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([data], { type: 'application/json' })); a.download = 'trading-sauvegarde.json'; a.click(); }
+  else if (b.id === 'exp') { const data = JSON.stringify({ settings: S, journal: store.get('journal', []), positions: store.get('positions', []), track: store.get('track', []) }), a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([data], { type: 'application/json' })); a.download = 'trading-sauvegarde.json'; a.click(); }
 });
 document.addEventListener('change', async e => {
   const t = e.target;
   if (t.id === 'sym') selectAsset(t.value);
   else if (t.id === 'tf') setTf(t.value);
   else if (t.id === 'add' && t.value) { S.watch.push(t.value); save(); fillSelects(); render(); }
-  else if (t.id === 'imp' && t.files[0]) { try { const d = JSON.parse(await t.files[0].text()); if (!d.settings || !Array.isArray(d.journal)) throw 0; store.set('settings', d.settings); store.set('journal', d.journal); store.set('positions', d.positions || []); location.reload(); } catch { toast('Fichier de sauvegarde invalide.'); } }
+  else if (t.id === 'imp' && t.files[0]) { try { const d = JSON.parse(await t.files[0].text()); if (!d.settings || !Array.isArray(d.journal)) throw 0; store.set('settings', d.settings); store.set('journal', d.journal); store.set('positions', d.positions || []); store.set('track', d.track || []); location.reload(); } catch { toast('Fichier de sauvegarde invalide.'); } }
   else if (t.dataset.set) { const k = t.dataset.set;
     if (k === 'strat' || k === 'newsAt') S[k] = t.value; else { const n = parseFloat(t.value.replace(',', '.')); if (!(n > 0)) return toast('Valeur invalide.'); if (['contract', 'minLot', 'spread'].includes(k)) S[k][S.symbol] = n; else S[k] = n; }
     save(); if (view === 'risk') calcRisk(); }

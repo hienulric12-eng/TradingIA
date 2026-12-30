@@ -11,7 +11,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
 <style>
-:root{--bg:#0b0f14;--card:#121821;--line:#222c39;--tx:#e6edf3;--mu:#8b98a9;--up:#2ebd85;--dn:#f6465d;--ac:#d4a949}
+:root{--bg:#080b10;--card:#111722;--line:#212b3a;--tx:#e6edf3;--mu:#8b98a9;--up:#2ebd85;--dn:#f6465d;--ac:#d4a949}
 *{box-sizing:border-box;margin:0;padding:0}
 body{background:var(--bg);color:var(--tx);font:15px/1.45 -apple-system,system-ui,sans-serif;padding:env(safe-area-inset-top) 0 calc(72px + env(safe-area-inset-bottom));font-variant-numeric:tabular-nums}
 header{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line);padding:8px 12px;display:flex;gap:8px;align-items:center}
@@ -37,6 +37,32 @@ ul{padding-left:18px}
 #toast{position:fixed;left:12px;right:12px;bottom:calc(80px + env(safe-area-inset-bottom));background:var(--ac);color:#111;padding:10px 12px;border-radius:8px;display:none;z-index:9;font-weight:600}
 .tv{height:70vh;background:var(--card);border-radius:10px;overflow:hidden}
 img.shot{max-width:100%;border-radius:8px;margin-top:6px}
+
+header{background:rgba(8,11,16,.92);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}
+header .px b{font-size:22px;letter-spacing:-.01em}
+.card{background:linear-gradient(180deg,#141b28,#0f1520);border-radius:16px;padding:14px;margin-bottom:12px}
+.card.good{border-color:rgba(46,189,133,.55);box-shadow:0 0 0 1px rgba(46,189,133,.15),0 8px 24px rgba(46,189,133,.08)}
+.card.bad{border-color:rgba(246,70,93,.55);box-shadow:0 0 0 1px rgba(246,70,93,.15),0 8px 24px rgba(246,70,93,.08)}
+.card.warn{border-color:rgba(212,169,73,.45)}
+.big{font-size:26px;font-weight:800;letter-spacing:-.01em;margin-bottom:4px}
+h2{font-size:12px;font-weight:700}
+.tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:10px 0}
+.tiles>div{background:#0b1018;border:1px solid var(--line);border-radius:12px;padding:8px;min-width:0}
+.tiles small{display:block;font-size:11px;color:var(--mu)}.tiles b{font-size:15px;overflow-wrap:anywhere}
+.tiles .t-sl b{color:var(--dn)}.tiles .t-tp b{color:var(--up)}
+.meter{display:flex;gap:3px;align-items:center;margin:6px 0}.meter i{width:16px;height:6px;border-radius:3px;background:var(--line)}
+.meter i.mid{background:var(--ac)}.meter i.hi{background:var(--up)}.meter span{font-size:12px;color:var(--mu);margin-left:6px}
+.chips button{min-height:36px;padding:7px 14px}
+button.btn{border-radius:12px}button.btn.go{min-height:48px}
+nav{background:rgba(17,23,34,.95);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}
+nav button{padding:8px 0 10px;font-size:11px;display:flex;flex-direction:column;align-items:center;gap:3px}
+nav svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.scan,.item{width:100%;font:inherit;color:var(--tx);background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px;margin-bottom:8px;text-align:left}
+.scan{display:flex;flex-direction:column;gap:4px}.scan.good{border-left:4px solid var(--up)}.scan.bad{border-left:4px solid var(--dn)}
+.scan-top,.scan-sig,.item{display:flex;align-items:center;gap:8px;justify-content:space-between}
+.scan-sig{justify-content:flex-start;flex-wrap:wrap}.scan-sig .meter i{width:8px}
+.tag{font-size:11px;border:1px solid var(--line);border-radius:10px;padding:2px 8px;color:var(--mu)}
+.item span{color:var(--mu);font-size:20px}
 </style>
 </head>
 <body>
@@ -48,7 +74,7 @@ img.shot{max-width:100%;border-radius:8px;margin-top:6px}
 <main id="view"></main>
 <div id="toast" role="status"></div>
 <nav id="nav"></nav>
-<script src="engine.js?v=2.2"></script>
-<script src="app.js?v=2.2"></script>
+<script src="engine.js?v=3.0"></script>
+<script src="app.js?v=3.0"></script>
 </body>
 </html>
